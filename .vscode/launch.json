@@ -1,0 +1,17 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Python: Train_fc_tcnhf1",
+            "type": "python",
+            "request": "launch",
+            "program": "${workspaceFolder}/simulation/train_fc/Train_fc_tcnhf1.py",
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal",
+            "justMyCode": false,
+            "env": {
+                "PYTHONPATH": "${workspaceFolder}/simulation:${workspaceFolder}:/home/rm/Workspace/rm75_act/src/useforRL"
+            }
+        }
+    ]
+}

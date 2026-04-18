@@ -1,0 +1,15 @@
+{
+    "python-envs.defaultEnvManager": "ms-python.python:conda",
+    "python-envs.defaultPackageManager": "ms-python.python:conda",
+    "python.defaultInterpreterPath": "/usr/bin/python3",
+    "python.analysis.extraPaths": [
+        "${workspaceFolder}",
+        "/home/rm/Workspace/rm75_act/src/useforRL"
+    ],
+    "python.autoComplete.extraPaths": [
+        "${workspaceFolder}",
+        "/home/rm/Workspace/rm75_act/src/useforRL"
+    ],
+    "python.analysis.autoImportCompletions": true,
+    "python.analysis.indexing": true
+}
