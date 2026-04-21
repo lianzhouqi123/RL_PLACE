@@ -5,6 +5,53 @@ from pathlib import Path
 
 import numpy as np
 
+RBF_ALL_PARAMETER_NAMES = [
+    "kx",
+    "ky",
+    "kz",
+    "krx",
+    "kry",
+    "krz",
+    "dx",
+    "dy",
+    "dz",
+    "drx",
+    "dry",
+    "drz",
+]
+RBF_CORE_PARAMETER_NAMES = ["kx", "ky", "krz", "dx", "dy", "drz"]
+
+
+def resolve_parameter_names(parameter_interface: str):
+    parameter_interface = str(parameter_interface).strip().lower()
+    if parameter_interface == "core_6d":
+        return list(RBF_CORE_PARAMETER_NAMES)
+    if parameter_interface == "full_12d":
+        return list(RBF_ALL_PARAMETER_NAMES)
+    raise ValueError(
+        "`parameter_interface` must be one of ['core_6d', 'full_12d'], "
+        f"got {parameter_interface!r}."
+    )
+
+
+CONFIG = {
+    "csv_path": Path("result/rbf_spsa_2/rbf_input_samples_shadow.csv"),
+    "output_path": Path("result/rbf_spsa_2/rbf_cluster_config.json"),
+    "feature_prefix": "rbf_feature_z_raw",
+    "feature_dim": 12,
+    "num_basis": 32,
+    "dataset_mode": "all",
+    "normalize_features": True,
+    "feature_scale_quantile": 95.0,
+    "width_mode": "shared_fixed",
+    "shared_width": 0.5,
+    "width_floor": 0.12,
+    "max_iter": 100,
+    "tol": 1e-4,
+    "seed": 0,
+    "parameter_interface": "full_12d",
+}
+
 
 def load_feature_matrix(csv_path: Path, *, feature_prefix: str, feature_dim: int):
     with csv_path.open("r", encoding="utf-8", newline="") as file_obj:
@@ -27,6 +74,21 @@ def load_feature_matrix(csv_path: Path, *, feature_prefix: str, feature_dim: int
         dtype=bool,
     )
     return matrix, contact_mask
+
+
+def compute_feature_scales(
+    data: np.ndarray,
+    *,
+    normalize_features: bool,
+    feature_scale_quantile: float,
+):
+    data = np.asarray(data, dtype=np.float64)
+    if data.ndim != 2:
+        raise ValueError("`data` must be a 2-D array.")
+    if not bool(normalize_features):
+        return np.ones(data.shape[1], dtype=np.float64)
+    scales = np.percentile(np.abs(data), float(feature_scale_quantile), axis=0)
+    return np.maximum(scales, 1e-9)
 
 
 def build_dataset(matrix, contact_mask, *, dataset_mode: str):
@@ -167,84 +229,126 @@ def main():
     parser.add_argument(
         "--csv-path",
         type=Path,
-        default=Path("result/rbf_input_samples.csv"),
+        default=CONFIG["csv_path"],
         help="CSV file containing logged RBF features.",
     )
     parser.add_argument(
         "--output-path",
         type=Path,
-        default=Path("result/rbf_cluster_config.json"),
+        default=CONFIG["output_path"],
         help="Where to write the generated JSON config.",
     )
     parser.add_argument(
         "--feature-prefix",
         type=str,
-        default="rbf_feature_z",
+        default=CONFIG["feature_prefix"],
         help="CSV column prefix used for clustering.",
     )
     parser.add_argument(
         "--feature-dim",
         type=int,
-        default=12,
+        default=CONFIG["feature_dim"],
         help="Feature dimension used by the RBF model.",
     )
     parser.add_argument(
         "--num-basis",
         type=int,
-        default=128,
+        default=CONFIG["num_basis"],
         help="Number of RBF basis centers to generate.",
     )
     parser.add_argument(
         "--dataset-mode",
         type=str,
-        default="all",
+        default=CONFIG["dataset_mode"],
         choices=["all", "free", "contact", "balanced"],
         help="Which subset of CSV rows to cluster.",
     )
     parser.add_argument(
+        "--normalize-features",
+        action="store_true",
+        default=bool(CONFIG["normalize_features"]),
+        help="Normalize raw RBF features by data-driven feature_scales before clustering.",
+    )
+    parser.add_argument(
+        "--no-normalize-features",
+        action="store_false",
+        dest="normalize_features",
+        help="Disable feature normalization; equivalent to using feature_scales = ones.",
+    )
+    parser.add_argument(
+        "--feature-scale-quantile",
+        type=float,
+        default=CONFIG["feature_scale_quantile"],
+        help="Quantile of |rbf_feature_z_raw| used to compute feature_scales.",
+    )
+    parser.add_argument(
         "--width-mode",
         type=str,
-        default="shared_fixed",
+        default=CONFIG["width_mode"],
         choices=["shared_fixed", "cluster_std"],
         help="How to generate widths.",
     )
     parser.add_argument(
         "--shared-width",
         type=float,
-        default=0.35,
+        default=CONFIG["shared_width"],
         help="Shared width value when `width-mode=shared_fixed`.",
     )
     parser.add_argument(
         "--width-floor",
         type=float,
-        default=0.12,
+        default=CONFIG["width_floor"],
         help="Minimum width when using data-driven width estimation.",
     )
     parser.add_argument(
         "--max-iter",
         type=int,
-        default=100,
+        default=CONFIG["max_iter"],
         help="Maximum KMeans iterations.",
     )
     parser.add_argument(
         "--tol",
         type=float,
-        default=1e-4,
+        default=CONFIG["tol"],
         help="Convergence tolerance for KMeans center movement.",
     )
     parser.add_argument(
         "--seed",
         type=int,
-        default=0,
+        default=CONFIG["seed"],
         help="Random seed.",
+    )
+    parser.add_argument(
+        "--parameter-interface",
+        type=str,
+        default=CONFIG["parameter_interface"],
+        choices=["core_6d", "full_12d"],
+        help="Named parameter interface used to size the placeholder weight matrix.",
     )
     parser.add_argument(
         "--parameter-names",
         nargs="+",
-        default=["kx", "ky", "krz", "dx", "dy", "drz"],
-        help="Parameter names used to size the placeholder weight matrix.",
+        default=None,
+        help=(
+            "Optional explicit parameter names. When omitted, the names are resolved "
+            "from `parameter-interface`."
+        ),
     )
     args = parser.parse_args()
+
+    parameter_names = (
+        list(args.parameter_names)
+        if args.parameter_names is not None
+        else resolve_parameter_names(args.parameter_interface)
+    )
+
+    print("Using CONFIG:")
+    for key, value in CONFIG.items():
+        print(f"  {key} = {value}")
+    print("Resolved runtime args:")
+    for key, value in vars(args).items():
+        print(f"  {key} = {value}")
+    print(f"  resolved_parameter_names = {parameter_names}")
 
     matrix, contact_mask = load_feature_matrix(
         args.csv_path,
@@ -256,15 +360,21 @@ def main():
         contact_mask,
         dataset_mode=args.dataset_mode,
     )
-    centers, labels = run_kmeans(
+    feature_scales = compute_feature_scales(
         dataset,
+        normalize_features=args.normalize_features,
+        feature_scale_quantile=args.feature_scale_quantile,
+    )
+    normalized_dataset = dataset / feature_scales[None, :]
+    centers, labels = run_kmeans(
+        normalized_dataset,
         num_clusters=args.num_basis,
         max_iter=args.max_iter,
         tol=args.tol,
         seed=args.seed,
     )
     widths = build_widths(
-        dataset,
+        normalized_dataset,
         centers,
         labels,
         width_mode=args.width_mode,
@@ -281,19 +391,24 @@ def main():
             "feature_dim": args.feature_dim,
             "num_basis": args.num_basis,
             "dataset_mode": args.dataset_mode,
+            "normalize_features": bool(args.normalize_features),
+            "feature_scale_quantile": float(args.feature_scale_quantile),
             "width_mode": args.width_mode,
             "shared_width": args.shared_width,
             "width_floor": args.width_floor,
             "seed": args.seed,
+            "parameter_interface": args.parameter_interface,
+            "resolved_parameter_names": list(parameter_names),
         },
         "rbf_admittance_compensation": {
             "centers": centers.tolist(),
             "widths": widths.tolist(),
+            "feature_scales": feature_scales.tolist(),
             "weights": np.zeros(
-                (args.num_basis, len(args.parameter_names)),
+                (args.num_basis, len(parameter_names)),
                 dtype=np.float64,
             ).tolist(),
-            "parameter_names": list(args.parameter_names),
+            "parameter_names": list(parameter_names),
         },
     }
     with args.output_path.open("w", encoding="utf-8") as file_obj:
@@ -301,6 +416,7 @@ def main():
 
     print(f"Wrote RBF cluster config to {args.output_path}")
     print(f"dataset shape: {dataset.shape}")
+    print(f"feature_scales: {feature_scales}")
     print(f"centers shape: {centers.shape}")
     print(f"widths shape: {widths.shape}")
 

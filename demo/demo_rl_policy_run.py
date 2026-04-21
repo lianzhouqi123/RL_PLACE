@@ -61,8 +61,8 @@ ENV_CONFIG = {
     "vise_pose_w": [0.0435, -0.686, -0.203, 0.64085638,  0.29883624, 0.64085638, -0.29883624],  # 虎钳在 world 系下的位姿，[x, y, z, qw, qx, qy, qz]。
 
     "if_change_k_by_action": True,  # 是否允许 `step(action)` 根据动作后 6 维修改导纳刚度。
-    "execution_error_compensation_gain_xyz": [0.5, 0.5, 0.5, 1, 1, 1],  # 执行误差补偿增益；前 3 维是位置，后 3 维是姿态旋转向量误差。
-    "execution_error_compensation_max_mps_xyz": [0.01, 0.01, 0.005, 0.1, 0.1, 0.1],  # 执行误差补偿速度限幅；前 3 维单位 m/s，后 3 维单位 rad/s。
+    "execution_error_compensation_gain_xyz": [0.0, 0.0, 0., 0, 0, 0],  # 执行误差补偿增益；前 3 维是位置，后 3 维是姿态旋转向量误差。
+    "execution_error_compensation_max_mps_xyz": [0.0, 0.0, 0.00, 0., 0., 0.],  # 执行误差补偿速度限幅；前 3 维单位 m/s，后 3 维单位 rad/s。
     "execution_error_compensation_clip_to_action_range": False,  # False 表示补偿增量不再受策略动作上下限二次裁剪。
     "stop_wrench_norm_threshold": 50,  # 若 `wrench_world` 的范数大于该阈值，则提前停止；None 表示关闭。
     "stop_vise_eef_world_x_diff_threshold": 0.004,  # 若 world 系下 `abs(vise_x - eef_x)` 小于该阈值，则认为 x 方向已对齐。

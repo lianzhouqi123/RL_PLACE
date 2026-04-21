@@ -33,17 +33,143 @@ POLICY_PERIOD_SEC = 0.010
 STEP_WAIT_MODE = "applied_once"
 ASYNC_STATUS_POLL_SEC = 0.2
 LOG_EVERY_N_STEPS = 1
-RBF_INPUT_CSV_PATH = Path(PROJECT_ROOT) / "result" / "rbf_input_samples.csv"
-RBF_CLUSTER_CONFIG_PATH = Path(PROJECT_ROOT) / "result" / "rbf_cluster_config.json"
+RBF_APPLY_TO_CONTROL_ENV_VAR = "RL_PLACE_APPLY_RBF_TO_CONTROL"
+RBF_RESULT_DIR = Path(
+    os.environ.get(
+        "RL_PLACE_RBF_RESULT_DIR",
+        Path(PROJECT_ROOT) / "result" / "rbf_1",
+    )
+)
+RBF_INPUT_CSV_STEM = "rbf_input_samples"
+RBF_SHADOW_CSV_SUFFIX = "_shadow"
+RBF_ONPOLICY_NEXT_CONFIG_PATH = RBF_RESULT_DIR / "rbf_weight_onpolicy_next.json"
+RBF_SUPERVISED_CONFIG_PATH = RBF_RESULT_DIR / "rbf_weight_init_supervised.json"
+RBF_CLUSTER_CONFIG_PATH = RBF_RESULT_DIR / "rbf_cluster_config.json"
+RBF_CONFIG_CANDIDATE_PATHS = [
+    RBF_ONPOLICY_NEXT_CONFIG_PATH,
+    RBF_SUPERVISED_CONFIG_PATH,
+    RBF_CLUSTER_CONFIG_PATH,
+]
 
-RBF_NUM_BASIS = 128
+RBF_NUM_BASIS = 32
 RBF_FEATURE_MODE = "expanded_wrench_velocity_error_12d"
 RBF_FEATURE_DIM = 12
-RBF_PARAMETER_NAMES = ["kx", "ky", "krz", "dx", "dy", "drz"]
+RBF_ALL_PARAMETER_NAMES = [
+    "kx",
+    "ky",
+    "kz",
+    "krx",
+    "kry",
+    "krz",
+    "dx",
+    "dy",
+    "dz",
+    "drx",
+    "dry",
+    "drz",
+]
+RBF_CORE_PARAMETER_NAMES = ["kx", "ky", "krz", "dx", "dy", "drz"]
+RBF_PARAMETER_INTERFACE = "full_12d" # "core_6d" 或 "full_12d"
+RBF_USE_FEATURE_NORMALIZATION = True
 RBF_FEATURE_SCALES_P95 = [
     18.205447, 3.226394, 17.330972, 0.670822, 3.043148, 0.540635,
     0.024684, 0.008240, 0.023904, 0.014084, 0.019249, 0.023050,
 ]
+
+
+def env_bool(name, default):
+    raw_value = os.environ.get(name)
+    if raw_value is None:
+        return bool(default)
+    normalized = str(raw_value).strip().lower()
+    if normalized in {"1", "true", "yes", "y", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "n", "off"}:
+        return False
+    raise ValueError(
+        f"Environment variable {name} must be a boolean value, got {raw_value!r}."
+    )
+
+
+APPLY_RBF_TO_CONTROL = env_bool(RBF_APPLY_TO_CONTROL_ENV_VAR, True)
+
+RBF_GAMMA_BY_PARAMETER = {name: 1.0 for name in RBF_ALL_PARAMETER_NAMES}
+RBF_LAMBDA_BY_PARAMETER = {
+    name: 0.08 for name in RBF_ALL_PARAMETER_NAMES[:6]
+}
+RBF_LAMBDA_BY_PARAMETER.update(
+    {name: 0.12 for name in RBF_ALL_PARAMETER_NAMES[6:]}
+)
+RBF_INACTIVE_LAMBDA_BY_PARAMETER = {
+    name: 0.12 for name in RBF_ALL_PARAMETER_NAMES[:6]
+}
+RBF_INACTIVE_LAMBDA_BY_PARAMETER.update(
+    {name: 0.18 for name in RBF_ALL_PARAMETER_NAMES[6:]}
+)
+RBF_DELTA_MAX_BY_PARAMETER = {
+    name: 2.0 for name in RBF_ALL_PARAMETER_NAMES[:6]
+}
+RBF_DELTA_MAX_BY_PARAMETER.update(
+    {name: 8.0 for name in RBF_ALL_PARAMETER_NAMES[6:]}
+)
+RBF_THETA_MIN_BY_PARAMETER = {
+    name: 40.0 for name in RBF_ALL_PARAMETER_NAMES[:6]
+}
+RBF_THETA_MIN_BY_PARAMETER.update(
+    {name: 120.0 for name in RBF_ALL_PARAMETER_NAMES[6:]}
+)
+RBF_THETA_MAX_BY_PARAMETER = {
+    name: 220.0 for name in RBF_ALL_PARAMETER_NAMES[:6]
+}
+RBF_THETA_MAX_BY_PARAMETER.update(
+    {name: 600.0 for name in RBF_ALL_PARAMETER_NAMES[6:]}
+)
+
+
+def resolve_rbf_parameter_names(parameter_interface):
+    parameter_interface = str(parameter_interface).strip().lower()
+    if parameter_interface == "core_6d":
+        return list(RBF_CORE_PARAMETER_NAMES)
+    if parameter_interface == "full_12d":
+        return list(RBF_ALL_PARAMETER_NAMES)
+    raise ValueError(
+        "`RBF_PARAMETER_INTERFACE` must be one of ['core_6d', 'full_12d'], "
+        f"got {parameter_interface!r}."
+    )
+
+
+def build_parameter_vector(parameter_names, values_by_parameter):
+    parameter_names = list(parameter_names)
+    missing_names = [
+        name for name in parameter_names if name not in values_by_parameter
+    ]
+    if missing_names:
+        raise KeyError(f"Missing parameter defaults for {missing_names}.")
+    return [float(values_by_parameter[name]) for name in parameter_names]
+
+
+def build_default_rbf_parameter_runtime_config(parameter_names):
+    parameter_names = list(parameter_names)
+    return {
+        "gamma": build_parameter_vector(parameter_names, RBF_GAMMA_BY_PARAMETER),
+        "lambda": build_parameter_vector(parameter_names, RBF_LAMBDA_BY_PARAMETER),
+        "inactive_lambda": build_parameter_vector(
+            parameter_names,
+            RBF_INACTIVE_LAMBDA_BY_PARAMETER,
+        ),
+        "delta_max": build_parameter_vector(parameter_names, RBF_DELTA_MAX_BY_PARAMETER),
+        "theta_min": build_parameter_vector(parameter_names, RBF_THETA_MIN_BY_PARAMETER),
+        "theta_max": build_parameter_vector(parameter_names, RBF_THETA_MAX_BY_PARAMETER),
+    }
+
+
+def build_default_feature_scales(*, feature_dim, use_feature_normalization):
+    if bool(use_feature_normalization):
+        return list(RBF_FEATURE_SCALES_P95[:feature_dim])
+    return [1.0] * int(feature_dim)
+
+
+RBF_PARAMETER_NAMES = resolve_rbf_parameter_names(RBF_PARAMETER_INTERFACE)
 
 
 def build_placeholder_rbf_config(
@@ -93,29 +219,57 @@ RBF_PLACEHOLDER_CONFIG = build_placeholder_rbf_config(
     num_basis=RBF_NUM_BASIS,
     parameter_names=RBF_PARAMETER_NAMES,
 )
+RBF_RUNTIME_PARAMETER_DEFAULTS = build_default_rbf_parameter_runtime_config(
+    RBF_PARAMETER_NAMES
+)
+
+
+def resolve_rbf_input_csv_path(*, apply_to_control):
+    stem = RBF_INPUT_CSV_STEM if bool(apply_to_control) else f"{RBF_INPUT_CSV_STEM}{RBF_SHADOW_CSV_SUFFIX}"
+    return RBF_RESULT_DIR / f"{stem}.csv"
 
 
 def load_rbf_cluster_config(
     *,
-    config_path,
+    config_path=None,
+    config_paths=None,
     default_rbf_config,
 ):
-    config_path = Path(config_path)
     merged_config = dict(default_rbf_config)
-    if not config_path.exists():
+
+    if config_paths is None:
+        candidate_paths = [config_path] if config_path is not None else []
+    elif isinstance(config_paths, (str, Path)):
+        candidate_paths = [config_paths]
+    else:
+        candidate_paths = list(config_paths)
+
+    loaded_config_path = None
+    for candidate_path in candidate_paths:
+        candidate_path = Path(candidate_path)
+        if candidate_path.exists():
+            loaded_config_path = candidate_path
+            break
+
+    if loaded_config_path is None:
         return merged_config, None
 
-    with config_path.open("r", encoding="utf-8") as file_obj:
+    with loaded_config_path.open("r", encoding="utf-8") as file_obj:
         payload = json.load(file_obj)
 
     loaded_rbf_config = payload.get("rbf_admittance_compensation", payload)
     if not isinstance(loaded_rbf_config, dict):
         raise ValueError(
-            f"Invalid RBF config payload in {config_path}: expected object."
+            f"Invalid RBF config payload in {loaded_config_path}: expected object."
         )
 
     merged_config.update(loaded_rbf_config)
     parameter_names = list(merged_config.get("parameter_names", RBF_PARAMETER_NAMES))
+    runtime_defaults = build_default_rbf_parameter_runtime_config(parameter_names)
+    for key, default_value in runtime_defaults.items():
+        current_value = np.asarray(merged_config.get(key, []), dtype=np.float64)
+        if current_value.size != len(parameter_names):
+            merged_config[key] = list(default_value)
     centers = np.asarray(merged_config.get("centers", []), dtype=np.float64)
     if centers.ndim == 1:
         centers = centers.reshape(1, -1)
@@ -126,7 +280,7 @@ def load_rbf_cluster_config(
         merged_config["weights"] = np.zeros(expected_weight_shape, dtype=np.float64).tolist()
     elif num_basis > 0:
         merged_config["weights"] = weights.reshape(expected_weight_shape).tolist()
-    return merged_config, config_path
+    return merged_config, loaded_config_path
 
 
 class VectorRangeTracker:
@@ -397,7 +551,7 @@ ENV_CONFIG = {
     "scale_wrench": [1 / 30.0, 1 / 30.0, 1 / 30.0, 1 / 10.0, 1 / 10.0, 1 / 10.0],  # 力觉观测缩放系数，对齐训练环境。
     "deterministic": True,  # 策略推理是否使用确定性输出。
 
-    "vise_pose_w": [0.043, -0.685, -0.203, 0.64085638,  0.29883624, 0.64085638, -0.29883624],  # 虎钳在 world 系下的位姿，[x, y, z, qw, qx, qy, qz]。
+    "vise_pose_w": [0.047, -0.680, -0.203, 0.64085638,  0.29883624, 0.64085638, -0.29883624],  # 虎钳在 world 系下的位姿，[x, y, z, qw, qx, qy, qz]。
 
     "if_change_k_by_action": True,  # 是否允许 `step(action)` 根据动作后 6 维修改导纳刚度。
     "execution_error_compensation_gain_xyz": [0.5, 0.5, 0.5, 1, 1, 1],  # 执行误差补偿增益；前 3 维是位置，后 3 维是姿态旋转向量误差。
@@ -406,9 +560,12 @@ ENV_CONFIG = {
     "execution_error_compensation_disable_during_contact": True,  # 接触状态机进入 contact 后，停止这一路线性执行误差补偿。
     "rbf_admittance_compensation": {
         "enabled": True,  # 保留计算链路和日志。
-        "apply_to_control": False,  # False 表示先只计算 RBF，不真的改动导纳控制参数。
+        "apply_to_control": APPLY_RBF_TO_CONTROL,  # False 表示先只计算 RBF，不真的改动导纳控制参数。
         "feature_mode": RBF_FEATURE_MODE,  # 改成直接扩维：z = [|wrench_local|, |velocity_error_local|]。
-        "feature_scales": RBF_FEATURE_SCALES_P95,  # 12维输入的 p95 归一化尺度。
+        "feature_scales": build_default_feature_scales(
+            feature_dim=RBF_FEATURE_DIM,
+            use_feature_normalization=RBF_USE_FEATURE_NORMALIZATION,
+        ),  # 若关掉归一化，则这里退化成全 1，相当于直接使用 raw 特征。
         "parameter_names": RBF_PLACEHOLDER_CONFIG["parameter_names"],  # 第一版建议只开少量最关键维度。
         "contact_force_enter_norm_threshold": 3.0,  # 平移力进入接触阈值。
         "contact_force_exit_norm_threshold": 1.8,  # 平移力退出接触阈值，低于 enter 形成滞回。
@@ -424,18 +581,21 @@ ENV_CONFIG = {
         "centers": RBF_PLACEHOLDER_CONFIG["centers"],  # 占位 RBF 中心；改 `RBF_NUM_BASIS` 会同步改变行数。
         "widths": RBF_PLACEHOLDER_CONFIG["widths"],
         "weights": RBF_PLACEHOLDER_CONFIG["weights"],  # 这里预留给后续真机数据拟合出来的 W；当前全 0 不改变导纳。
-        "gamma": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],  # 参数更新步长 Γ。
-        "lambda": [0.08, 0.08, 0.08, 0.12, 0.12, 0.12],  # 接触时的回归项 Λ。
-        "inactive_lambda": [0.12, 0.12, 0.12, 0.18, 0.18, 0.18],  # 非接触时的缓慢回归项。
-        "delta_max": [2.0, 2.0, 2.0, 8.0, 8.0, 8.0],  # 单拍参数变化限幅。
-        "theta_min": [40.0, 40.0, 40.0, 120.0, 120.0, 120.0],  # 选中参数的安全下界。
-        "theta_max": [220.0, 220.0, 220.0, 600.0, 600.0, 600.0],  # 选中参数的安全上界。
+        "gamma": RBF_RUNTIME_PARAMETER_DEFAULTS["gamma"],  # 参数更新步长 Γ，按 parameter_names 自动投影。
+        "lambda": RBF_RUNTIME_PARAMETER_DEFAULTS["lambda"],  # 接触时的回归项 Λ。
+        "inactive_lambda": RBF_RUNTIME_PARAMETER_DEFAULTS["inactive_lambda"],  # 非接触时的缓慢回归项。
+        "delta_max": RBF_RUNTIME_PARAMETER_DEFAULTS["delta_max"],  # 单拍参数变化限幅。
+        "theta_min": RBF_RUNTIME_PARAMETER_DEFAULTS["theta_min"],  # 选中参数的安全下界。
+        "theta_max": RBF_RUNTIME_PARAMETER_DEFAULTS["theta_max"],  # 选中参数的安全上界。
     },
-    "rbf_cluster_config_path": str(RBF_CLUSTER_CONFIG_PATH),  # 若存在聚类生成的配置文件，则启动时自动读取覆盖 centers/widths。
-    "stop_wrench_norm_threshold": 50,  # 若 `wrench_world` 的范数大于该阈值，则提前停止；None 表示关闭。
-    "stop_vise_eef_world_x_diff_threshold": 0.004,  # 若 world 系下 `abs(vise_x - eef_x)` 小于该阈值，则认为 x 方向已对齐。
-    "stop_vise_eef_world_y_diff_threshold": 0.004,  # 若 world 系下 `abs(vise_y - eef_y)` 小于该阈值，则认为 y 方向已对齐。
-    "stop_vise_eef_world_z_diff_threshold": 0.002,  # 若 world 系下 `abs(vise_z - eef_z)` 小于该阈值，则提前停止；None 表示关闭。
+    "rbf_config_paths": [
+        str(path) for path in RBF_CONFIG_CANDIDATE_PATHS
+    ],  # 按顺序尝试加载：on-policy next -> supervised -> cluster。
+    "rbf_cluster_config_path": str(RBF_CLUSTER_CONFIG_PATH),  # 旧字段兼容：未设置 rbf_config_paths 时使用。
+    "stop_wrench_norm_threshold": 80,  # 若 `wrench_world` 的范数大于该阈值，则提前停止；None 表示关闭。
+    "stop_vise_eef_world_x_diff_threshold": 0.007,  # 若 world 系下 `abs(vise_x - eef_x)` 小于该阈值，则认为 x 方向已对齐。
+    "stop_vise_eef_world_y_diff_threshold": 0.007,  # 若 world 系下 `abs(vise_y - eef_y)` 小于该阈值，则认为 y 方向已对齐。
+    "stop_vise_eef_world_z_diff_threshold": 0.005,  # 若 world 系下 `abs(vise_z - eef_z)` 小于该阈值，则提前停止；None 表示关闭。
 
     "step_dry_run_no_servo": False,  # 真机运行开关。为 False 时，`step()` 会真正启动 servo 执行策略动作。
     "step_dry_run_print_action": False,  # dry-run 时是否在终端打印解析后的动作；真机模式下这个开关不生效。
@@ -1018,19 +1178,29 @@ def main():
 
     env = None
     csv_logger = None
+    rbf_input_csv_path = None
     try:
         total_steps = compute_total_steps(RUN_DURATION_SEC, POLICY_PERIOD_SEC)
         env_config = dict(ENV_CONFIG)
         env_config["step_max"] = max(int(env_config.get("step_max", 0)), total_steps)
-        rbf_cluster_config_path = env_config.get("rbf_cluster_config_path")
+        rbf_config_paths = env_config.get("rbf_config_paths")
+        if rbf_config_paths is None:
+            rbf_config_paths = [env_config.get("rbf_cluster_config_path")]
         loaded_rbf_config, loaded_rbf_config_path = load_rbf_cluster_config(
-            config_path=rbf_cluster_config_path,
+            config_paths=rbf_config_paths,
             default_rbf_config=env_config["rbf_admittance_compensation"],
         )
+        loaded_rbf_config["apply_to_control"] = APPLY_RBF_TO_CONTROL
         env_config["rbf_admittance_compensation"] = loaded_rbf_config
+        rbf_apply_to_control = bool(
+            env_config["rbf_admittance_compensation"].get("apply_to_control", False)
+        )
+        rbf_input_csv_path = resolve_rbf_input_csv_path(
+            apply_to_control=rbf_apply_to_control
+        )
         run_id = f"{time.strftime('%Y%m%d_%H%M%S')}_{int(time.time_ns() % 1_000_000_000):09d}"
         csv_logger = RBFInputCsvLogger(
-            RBF_INPUT_CSV_PATH,
+            rbf_input_csv_path,
             run_id=run_id,
             total_steps=total_steps,
         )
@@ -1132,7 +1302,7 @@ def main():
         print(f"actor_path     = {ACTOR_PATH}")
         print(f"rbf_cfg_path   = {loaded_rbf_config_path}")
         print(f"run_id         = {run_id}")
-        print(f"rbf_csv_path   = {RBF_INPUT_CSV_PATH}")
+        print(f"rbf_csv_path   = {rbf_input_csv_path}")
 
         policy = build_policy_from_env(env, ACTOR_PATH)
         env.start_servo(sync_from_robot=True)

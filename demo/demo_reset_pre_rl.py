@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 
@@ -20,11 +21,13 @@ POS_RDM_RANGE = np.array(
     [
         [-0.04, 0.04],
         [-0.04, 0.04],
-        [0.04, 0.06],
-        [3 / 180 * np.pi, 5 / 180 * np.pi],
+        [0.05, 0.06],
+        [3 / 180 * np.pi, 7 / 180 * np.pi],
     ],
     dtype=float,
 )
+RESET_MOTION_TIMEOUT_SEC = 15.0
+PRE_RL_TARGET_POSE_ENV_VAR = "RL_PLACE_PRE_RL_TARGET_EEF_POSE_W_JSON"
 
 
 # `BaseEnv` 的初始化配置集中放在模块顶部，便于统一调参和复用。
@@ -38,6 +41,8 @@ ENV_CONFIG = {
         [0.0, 0.0, 0.0, 0.0, 0.0, -0.70710678, 0.70710678],
         dtype=float,
     ),
+    # Reset/pre-RL motion can be longer when randomized starts are far away.
+    "command_timeout_sec": RESET_MOTION_TIMEOUT_SEC,
 }
 
 
@@ -68,6 +73,16 @@ def _quat_multiply_wxyz(q1, q2):
     )
 
 
+def _reset_env(env, *args, **kwargs):
+    kwargs.setdefault("timeout_sec", RESET_MOTION_TIMEOUT_SEC)
+    return env.reset(*args, **kwargs)
+
+
+def _move_arm_to_eef_pose_world(env, target_eef_pose_w, **kwargs):
+    kwargs.setdefault("timeout_sec", RESET_MOTION_TIMEOUT_SEC)
+    return env.move_arm_to_eef_pose_world(target_eef_pose_w, **kwargs)
+
+
 def _sample_weighted_cone_tilt(angle_range_rad):
     angle_range_rad = np.asarray(angle_range_rad, dtype=float).reshape(2)
     low_max = float(angle_range_rad[0])
@@ -86,6 +101,26 @@ def _sample_weighted_cone_tilt(angle_range_rad):
     if selector < low_span:
         return float(np.random.uniform(0.0, low_max))
     return float(np.random.uniform(low_max, high_max))
+
+
+def _load_external_pre_rl_target_pose_w():
+    raw_value = os.environ.get(PRE_RL_TARGET_POSE_ENV_VAR, "").strip()
+    if not raw_value:
+        return None
+    try:
+        values = json.loads(raw_value)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(
+            f"环境变量 {PRE_RL_TARGET_POSE_ENV_VAR} 不是合法 JSON: {raw_value!r}"
+        ) from exc
+    target_pose = np.asarray(values, dtype=float).reshape(-1)
+    if target_pose.size != 7:
+        raise RuntimeError(
+            f"环境变量 {PRE_RL_TARGET_POSE_ENV_VAR} 应包含 7 个数，"
+            f"实际为 {target_pose.size} 个。"
+        )
+    target_pose[3:7] = _normalize_quat_wxyz(target_pose[3:7])
+    return target_pose
 
 
 def main():
@@ -109,86 +144,93 @@ def main():
     ).strip().lower()
     use_randomized_pre_rl = False
     if user_input in {"1"}:
-        env.reset(target_joint_6d=np.array([0, -1.2, 1.2, 0, 1.4, np.pi/2]))
+        _reset_env(env, target_joint_6d=np.array([0, -1.2, 1.2, 0, 1.4, np.pi/2]))
 
         target_eef_pose_w = np.array([-0.019, -0.5, -0.1, 0, -0.7071068, 0, 0.7071068])
-        env.move_arm_to_eef_pose_world(target_eef_pose_w)
+        _move_arm_to_eef_pose_world(env, target_eef_pose_w)
 
         target_eef_pose_w = np.array([-0.119, -0.4, -0.35, 0, -0.7071068, 0, 0.7071068])
-        env.move_arm_to_eef_pose_world(target_eef_pose_w)
+        _move_arm_to_eef_pose_world(env, target_eef_pose_w)
 
         target_eef_pose_w = np.array([-0.119, -0.4, -0.4, 0, -0.7071068, 0, 0.7071068])
-        env.move_arm_to_eef_pose_world(target_eef_pose_w)
+        _move_arm_to_eef_pose_world(env, target_eef_pose_w)
         
         env.move_gripper(0.5)
         time.sleep(1)
 
         target_eef_pose_w = np.array([-0.119, -0.4, -0.35, 0, -0.7071068, 0, 0.7071068])
-        env.move_arm_to_eef_pose_world(target_eef_pose_w)
+        _move_arm_to_eef_pose_world(env, target_eef_pose_w)
 
         target_eef_pose_w = np.array([-0.019, -0.5, -0.1, 0, -0.7071068, 0, 0.7071068])
-        env.move_arm_to_eef_pose_world(target_eef_pose_w)
+        _move_arm_to_eef_pose_world(env, target_eef_pose_w)
         
     elif user_input in {"2"}:
-        env.reset(reset_joint_pose=False, reset_gripper=False)
+        _reset_env(env, reset_joint_pose=False, reset_gripper=False)
         
         env.move_gripper(0.5)
         time.sleep(1)
 
     elif user_input in {"3"}:
-        env.reset(reset_joint_pose=False, reset_gripper=False)
+        _reset_env(env, reset_joint_pose=False, reset_gripper=False)
         use_randomized_pre_rl = True
 
     else:
         raise RuntimeError("输入命令不合法")
 
     target_eef_pose_w = np.array([0.0455, -0.682, -0.136 - 0.02, 0.64085638,  0.29883624, 0.64085638, -0.29883624])
-    env.move_arm_to_eef_pose_world(target_eef_pose_w)
+    _move_arm_to_eef_pose_world(env, target_eef_pose_w)
 
     if use_randomized_pre_rl:
-        insert_pose_w = np.array(
-            [0.0455, -0.682, -0.2, 0.64085638, 0.29883624, 0.64085638, -0.29883624],
-            dtype=float,
-        )
-        pos_noise = np.array(
-            [
-                np.random.uniform(POS_RDM_RANGE[0, 0], POS_RDM_RANGE[0, 1]),
-                np.random.uniform(POS_RDM_RANGE[1, 0], POS_RDM_RANGE[1, 1]),
-                np.random.uniform(POS_RDM_RANGE[2, 0], POS_RDM_RANGE[2, 1]),
-            ],
-            dtype=float,
-        )
-        tilt_angle = _sample_weighted_cone_tilt(POS_RDM_RANGE[3])
-        azimuth = float(np.random.uniform(0.0, 359.5 / 180.0 * np.pi))
-        q_noise = np.array(
-            [
-                np.cos(tilt_angle / 2.0),
-                np.sin(tilt_angle / 2.0) * np.cos(azimuth),
-                np.sin(tilt_angle / 2.0) * np.sin(azimuth),
-                0.0,
-            ],
-            dtype=float,
-        )
-        q_new = _normalize_quat_wxyz(
-            _quat_multiply_wxyz(q_noise, insert_pose_w[3:7])
-        )
-        target_eef_pose_w_rdm = np.concatenate(
-            [insert_pose_w[:3] + pos_noise, q_new],
-            axis=0,
-        )
-        print(
-            "随机化后的 pre-RL 位姿: "
-            f"pos_noise={np.array2string(pos_noise, precision=4, separator=', ')} | "
-            f"tilt_deg={np.rad2deg(tilt_angle):.3f} | "
-            f"azimuth_deg={np.rad2deg(azimuth):.3f}"
-        )
-        env.move_arm_to_eef_pose_world(target_eef_pose_w_rdm)
+        target_eef_pose_w_rdm = _load_external_pre_rl_target_pose_w()
+        if target_eef_pose_w_rdm is not None:
+            print(
+                "使用 auto-train 传入的 pre-RL 随机位姿: "
+                f"{np.array2string(target_eef_pose_w_rdm, precision=5, separator=', ')}"
+            )
+        else:
+            insert_pose_w = np.array(
+                [0.047, -0.680, -0.203, 0.64085638, 0.29883624, 0.64085638, -0.29883624],
+                dtype=float,
+            )
+            pos_noise = np.array(
+                [
+                    np.random.uniform(POS_RDM_RANGE[0, 0], POS_RDM_RANGE[0, 1]),
+                    np.random.uniform(POS_RDM_RANGE[1, 0], POS_RDM_RANGE[1, 1]),
+                    np.random.uniform(POS_RDM_RANGE[2, 0], POS_RDM_RANGE[2, 1]),
+                ],
+                dtype=float,
+            )
+            tilt_angle = _sample_weighted_cone_tilt(POS_RDM_RANGE[3])
+            azimuth = float(np.random.uniform(0.0, 359.5 / 180.0 * np.pi))
+            q_noise = np.array(
+                [
+                    np.cos(tilt_angle / 2.0),
+                    np.sin(tilt_angle / 2.0) * np.cos(azimuth),
+                    np.sin(tilt_angle / 2.0) * np.sin(azimuth),
+                    0.0,
+                ],
+                dtype=float,
+            )
+            q_new = _normalize_quat_wxyz(
+                _quat_multiply_wxyz(q_noise, insert_pose_w[3:7])
+            )
+            target_eef_pose_w_rdm = np.concatenate(
+                [insert_pose_w[:3] + pos_noise, q_new],
+                axis=0,
+            )
+            print(
+                "随机化后的 pre-RL 位姿: "
+                f"pos_noise={np.array2string(pos_noise, precision=4, separator=', ')} | "
+                f"tilt_deg={np.rad2deg(tilt_angle):.3f} | "
+                f"azimuth_deg={np.rad2deg(azimuth):.3f}"
+            )
+        _move_arm_to_eef_pose_world(env, target_eef_pose_w_rdm)
     else:
-        target_eef_pose_w = np.array([0.049, -0.65, -0.136, 0.64085638,  0.29883624, 0.64085638, -0.29883624])
-        env.move_arm_to_eef_pose_world(target_eef_pose_w)
+        target_eef_pose_w = np.array([0.047, -0.680, -0.136, 0.64085638,  0.29883624, 0.64085638, -0.29883624])
+        _move_arm_to_eef_pose_world(env, target_eef_pose_w)
 
-    # target_eef_pose_w = np.array([0.045, -0.682, -0.136 - 0.06 -0.007, 0.64085638,  0.29883624, 0.64085638, -0.29883624])
-    # env.move_arm_to_eef_pose_world(target_eef_pose_w)
+        # target_eef_pose_w = np.array([0.047, -0.680, -0.136 - 0.07, 0.64085638,  0.29883624, 0.64085638, -0.29883624])
+        # _move_arm_to_eef_pose_world(env, target_eef_pose_w)
 
     print(f"pose: {env.get_tcp_pose_base_state()}")
 
