@@ -1,1 +1,16 @@
-result/
+result/104
+result/121
+result/122
+result/123
+result/131
+result/132
+result/rbf_2
+result/rbf_2_1
+result/rbf_spsa_1
+result/rbf_spsa_2
+result/rbf_spsa_res_1/auto_run_spsa
+result/rbf_spsa_res_1/test_runs2
+result/rbf_spsa_res_1/rbf_input_samples_shadow.csv
+result/rbf_spsa_res_1/rbf_input_samples.csv
+result/rbf_spsa_res_1/shadow_collect_summary.csv
+
