@@ -35,14 +35,15 @@ def resolve_parameter_names(parameter_interface: str):
 
 
 CONFIG = {
-    "csv_path": Path("result/rbf_spsa_2/rbf_input_samples_shadow.csv"),
-    "output_path": Path("result/rbf_spsa_2/rbf_cluster_config.json"),
+    "csv_path": Path("result/rbf_spsa_res_1/rbf_input_samples_shadow.csv"),
+    "output_path": Path("result/rbf_spsa_res_1/rbf_cluster_config.json"),
     "feature_prefix": "rbf_feature_z_raw",
     "feature_dim": 12,
     "num_basis": 32,
     "dataset_mode": "all",
     "normalize_features": True,
     "feature_scale_quantile": 95.0,
+    "feature_scale_floor": 0.02,
     "width_mode": "shared_fixed",
     "shared_width": 0.5,
     "width_floor": 0.12,
@@ -81,14 +82,29 @@ def compute_feature_scales(
     *,
     normalize_features: bool,
     feature_scale_quantile: float,
+    feature_scale_floor,
 ):
     data = np.asarray(data, dtype=np.float64)
     if data.ndim != 2:
         raise ValueError("`data` must be a 2-D array.")
     if not bool(normalize_features):
         return np.ones(data.shape[1], dtype=np.float64)
+
+    floor = np.asarray(feature_scale_floor, dtype=np.float64)
+    if floor.ndim == 0:
+        floor = np.full(data.shape[1], float(floor), dtype=np.float64)
+    else:
+        floor = floor.reshape(-1)
+        if floor.size != data.shape[1]:
+            raise ValueError(
+                "`feature_scale_floor` must be a scalar or have exactly "
+                f"{data.shape[1]} elements, got {floor.size}."
+            )
+    if np.any(floor < 0.0):
+        raise ValueError(f"`feature_scale_floor` must be non-negative, got {floor}.")
+
     scales = np.percentile(np.abs(data), float(feature_scale_quantile), axis=0)
-    return np.maximum(scales, 1e-9)
+    return np.maximum(scales, np.maximum(floor, 1e-9))
 
 
 def build_dataset(matrix, contact_mask, *, dataset_mode: str):
@@ -282,6 +298,17 @@ def main():
         help="Quantile of |rbf_feature_z_raw| used to compute feature_scales.",
     )
     parser.add_argument(
+        "--feature-scale-floor",
+        type=float,
+        nargs="+",
+        default=CONFIG["feature_scale_floor"],
+        help=(
+            "Minimum feature scale. Provide one scalar for all dimensions, or "
+            "`feature-dim` values for per-dimension floors. Use 0 to recover "
+            "the old quantile-only behavior."
+        ),
+    )
+    parser.add_argument(
         "--width-mode",
         type=str,
         default=CONFIG["width_mode"],
@@ -364,6 +391,7 @@ def main():
         dataset,
         normalize_features=args.normalize_features,
         feature_scale_quantile=args.feature_scale_quantile,
+        feature_scale_floor=args.feature_scale_floor,
     )
     normalized_dataset = dataset / feature_scales[None, :]
     centers, labels = run_kmeans(
@@ -393,6 +421,11 @@ def main():
             "dataset_mode": args.dataset_mode,
             "normalize_features": bool(args.normalize_features),
             "feature_scale_quantile": float(args.feature_scale_quantile),
+            "feature_scale_floor": (
+                float(args.feature_scale_floor)
+                if np.asarray(args.feature_scale_floor).ndim == 0
+                else [float(value) for value in args.feature_scale_floor]
+            ),
             "width_mode": args.width_mode,
             "shared_width": args.shared_width,
             "width_floor": args.width_floor,

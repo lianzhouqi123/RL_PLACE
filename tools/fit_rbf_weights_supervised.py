@@ -26,9 +26,9 @@ from rbf_weight_fitting_common import (
 )
 
 config = {
-    "csv_path": Path("result/rbf_spsa_2/rbf_input_samples_shadow.csv"),
-    "rbf_config_path": Path("result/rbf_spsa_2/rbf_cluster_config.json"),
-    "output_path": Path("result/rbf_spsa_2/rbf_weight_init_supervised.json"),
+    "csv_path": Path("result/rbf_spsa_res_1/rbf_input_samples_shadow.csv"),
+    "rbf_config_path": Path("result/rbf_spsa_res_1/rbf_cluster_config.json"),
+    "output_path": Path("result/rbf_spsa_res_1/rbf_weight_init_supervised.json"),
     "feature_prefix": "rbf_feature_z_raw",
     "expected_parameter_interface": "match_input_config",
     "dataset_mode": "contact",
