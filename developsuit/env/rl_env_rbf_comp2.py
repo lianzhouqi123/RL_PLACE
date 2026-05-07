@@ -6,7 +6,10 @@ import time
 
 import numpy as np
 
-from developsuit.controllers import CartesianAdmittanceController
+from developsuit.controllers import (
+    CartesianAdmittanceController,
+    OnlineAdmittanceResidualOptimizer,
+)
 from developsuit.utils.transform_utils import mat2eul, mat2quat_wxyz, quat2mat_wxyz
 
 from .base_env import BaseEnv, _translate_pose_along_local_z_wxyz
@@ -1122,6 +1125,30 @@ class Env(BaseEnv):
             default_kd=self.default_kd,
             default_dd=self.default_dd,
         )
+        self.admittance_compensation_mode = str(
+            config.get("admittance_compensation_mode", "rbf")
+        ).strip().lower()
+        valid_compensation_modes = {"none", "rbf", "online_admittance_opt"}
+        if self.admittance_compensation_mode not in valid_compensation_modes:
+            raise ValueError(
+                "`admittance_compensation_mode` must be one of "
+                f"{sorted(valid_compensation_modes)}, got "
+                f"{self.admittance_compensation_mode!r}."
+            )
+        online_opt_config = dict(config.get("online_admittance_optimization", {}))
+        self.online_admittance_opt_enabled = bool(
+            online_opt_config.pop(
+                "enabled",
+                self.admittance_compensation_mode == "online_admittance_opt",
+            )
+        )
+        self.online_admittance_opt_apply_to_control = bool(
+            online_opt_config.pop("apply_to_control", True)
+        )
+        online_opt_config.setdefault("dt", self.admittance_dt)
+        self.online_admittance_optimizer = OnlineAdmittanceResidualOptimizer(
+            online_opt_config
+        )
         self.admittance_max_translational_error_m = float(
             admittance_config.get(
                 "max_translational_error_m",
@@ -1431,6 +1458,7 @@ class Env(BaseEnv):
             nominal_k=self.default_kd,
             nominal_d=self.default_dd,
         )
+        self.online_admittance_optimizer.reset()
         with self._servo_condition:
             self._target_kd = self.default_kd.copy()
             self._target_dd = self.default_dd.copy()
@@ -1549,6 +1577,74 @@ class Env(BaseEnv):
             self._servo_condition.notify_all()
 
         return target_seq, applied_k
+
+    def _compute_online_admittance_optimized_gains(
+        self,
+        *,
+        target_kd,
+        target_dd,
+        compensated_target_velocity_cmd,
+        wrench_world,
+        tick: float,
+    ) -> tuple[np.ndarray, np.ndarray, dict]:
+        optimizer = self.online_admittance_optimizer
+        optimizer.add_force_sample(wrench_world, timestamp=tick)
+
+        last_result = optimizer.last_result
+        opt_debug = {
+            "online_adm_opt_enabled": bool(self.online_admittance_opt_enabled),
+            "online_adm_opt_apply_to_control": bool(
+                self.online_admittance_opt_apply_to_control
+            ),
+            "online_adm_opt_mode_active": bool(
+                self.admittance_compensation_mode == "online_admittance_opt"
+            ),
+            "online_adm_opt_force_buffer_samples": int(len(optimizer.force_buffer)),
+        }
+        if (
+            self.online_admittance_opt_enabled
+            and optimizer.should_optimize(now=tick)
+        ):
+            error = self.eef_dn_controller.x_c - self.xd
+            velocity_error = (
+                self.eef_dn_controller.x_c_dot
+                - np.asarray(compensated_target_velocity_cmd, dtype=np.float64).reshape(6)
+            )
+            last_result = optimizer.solve(
+                nominal_k=target_kd,
+                nominal_d=target_dd,
+                md=np.diag(self.eef_dn_controller.Md).copy(),
+                error=error,
+                velocity_error=velocity_error,
+                dt=self.eef_dn_controller.dt,
+                now=tick,
+            )
+
+        if last_result is not None:
+            opt_debug.update(last_result.as_debug_dict())
+            return (
+                last_result.applied_k.copy(),
+                last_result.applied_d.copy(),
+                opt_debug,
+            )
+
+        opt_debug.update(
+            {
+                "online_adm_opt_success": False,
+                "online_adm_opt_status": "waiting_for_first_optimization",
+                "online_adm_opt_delta_k": np.zeros(6, dtype=np.float64),
+                "online_adm_opt_delta_d": np.zeros(6, dtype=np.float64),
+                "online_adm_opt_k_applied": np.asarray(
+                    target_kd,
+                    dtype=np.float64,
+                ).reshape(6),
+                "online_adm_opt_d_applied": np.asarray(
+                    target_dd,
+                    dtype=np.float64,
+                ).reshape(6),
+            }
+        )
+        return target_kd.copy(), target_dd.copy(), opt_debug
 
     def parse_action(self, action) -> dict:
         """
@@ -1869,7 +1965,11 @@ class Env(BaseEnv):
             "step_wall_time_sec": float(time.perf_counter() - loop_start_tick),
         }
         for key, value in servo_info.items():
-            if not key.startswith("rbf_"):
+            if not (
+                key.startswith("rbf_")
+                or key.startswith("online_adm_opt")
+                or key == "admittance_compensation_mode"
+            ):
                 continue
             if isinstance(value, np.ndarray):
                 info[key] = value.copy()
@@ -2555,15 +2655,47 @@ class Env(BaseEnv):
                             control_dt=control_dt,
                         )
                     )
+                opt_k_applied, opt_d_applied, opt_debug = (
+                    self._compute_online_admittance_optimized_gains(
+                        target_kd=target_kd,
+                        target_dd=target_dd,
+                        compensated_target_velocity_cmd=compensated_target_velocity_cmd,
+                        wrench_world=self.ctrl_f_ext_filtered,
+                        tick=tick,
+                    )
+                )
                 control_kd = (
-                    rbf_k_applied
-                    if self.rbf_admittance_compensator.apply_to_control
+                    opt_k_applied
+                    if (
+                        self.admittance_compensation_mode == "online_admittance_opt"
+                        and self.online_admittance_opt_enabled
+                        and self.online_admittance_opt_apply_to_control
+                    )
+                    else rbf_k_applied
+                    if (
+                        self.admittance_compensation_mode == "rbf"
+                        and self.rbf_admittance_compensator.apply_to_control
+                    )
                     else target_kd
                 )
                 control_dd = (
-                    rbf_d_applied
-                    if self.rbf_admittance_compensator.apply_to_control
+                    opt_d_applied
+                    if (
+                        self.admittance_compensation_mode == "online_admittance_opt"
+                        and self.online_admittance_opt_enabled
+                        and self.online_admittance_opt_apply_to_control
+                    )
+                    else rbf_d_applied
+                    if (
+                        self.admittance_compensation_mode == "rbf"
+                        and self.rbf_admittance_compensator.apply_to_control
+                    )
                     else target_dd
+                )
+                rbf_debug = dict(rbf_debug)
+                rbf_debug.update(opt_debug)
+                rbf_debug["admittance_compensation_mode"] = (
+                    self.admittance_compensation_mode
                 )
                 self.eef_dn_controller.set_gains(kd=control_kd, dd=control_dd)
 
