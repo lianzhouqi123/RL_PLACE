@@ -26,11 +26,11 @@ from developsuit.env.rl_env_rbf_comp2 import Env as RLEnv_Rbf_Comp
 from developsuit.utils.transform_utils import quat2mat
 
 
-ACTOR_PATH = Path(PROJECT_ROOT) / "result" / "128" / "actor_best.pth"
+ACTOR_PATH = Path(PROJECT_ROOT) / "result" / "142" / "actor_best.pth"
 RUN_DURATION_SEC = 10.0
 IF_CHANGE_K = True
 POLICY_DEVICE = "cpu"
-POLICY_PERIOD_SEC = 0.010
+POLICY_PERIOD_SEC = 0.030
 STEP_WAIT_MODE = "applied_once"
 ASYNC_STATUS_POLL_SEC = 0.2
 LOG_EVERY_N_STEPS = 1
@@ -58,8 +58,12 @@ RBF_CONFIG_CANDIDATE_PATHS = [
 ]
 
 RBF_NUM_BASIS = 32
-RBF_FEATURE_MODE = "expanded_wrench_velocity_error_12d"
-RBF_FEATURE_DIM = 12
+RBF_FEATURE_MODE = "windowed_wrench_velocity_error_5x12d"
+RBF_FEATURE_WINDOW_SIZE = 5
+RBF_FEATURE_SAMPLE_PERIOD_SEC = 0.005
+RBF_RESIDUAL_UPDATE_PERIOD_SEC = 0.025
+RBF_MIN_CONTACT_AGE_SEC = 0.025
+RBF_FEATURE_DIM = 12 * RBF_FEATURE_WINDOW_SIZE
 RBF_ALL_PARAMETER_NAMES = [
     "kx",
     "ky",
@@ -74,8 +78,17 @@ RBF_ALL_PARAMETER_NAMES = [
     "dry",
     "drz",
 ]
+RBF_DXD_PARAMETER_NAMES = [
+    "dxd_x",
+    "dxd_y",
+    "dxd_z",
+    "dxd_rx",
+    "dxd_ry",
+    "dxd_rz",
+]
+RBF_ALL_WITH_DXD_PARAMETER_NAMES = RBF_ALL_PARAMETER_NAMES + RBF_DXD_PARAMETER_NAMES
 RBF_CORE_PARAMETER_NAMES = ["kx", "ky", "krz", "dx", "dy", "drz"]
-RBF_PARAMETER_INTERFACE = "full_12d" # "core_6d" 或 "full_12d"
+RBF_PARAMETER_INTERFACE = "full_12d" # "core_6d"、"full_12d" 或 "full_18d"
 RBF_USE_FEATURE_NORMALIZATION = True
 RBF_FEATURE_SCALES_P95 = [
     18.205447, 3.226394, 17.330972, 0.670822, 3.043148, 0.540635,
@@ -100,18 +113,22 @@ def env_bool(name, default):
 APPLY_RBF_TO_CONTROL = env_bool(RBF_APPLY_TO_CONTROL_ENV_VAR, True)
 ENABLE_RBF_CSV_LOGGING = env_bool(RBF_ENABLE_CSV_LOGGING_ENV_VAR, False)
 
-RBF_GAMMA_BY_PARAMETER = {name: 1.0 for name in RBF_ALL_PARAMETER_NAMES}
+RBF_GAMMA_BY_PARAMETER = {name: 1.0 for name in RBF_ALL_WITH_DXD_PARAMETER_NAMES}
 RBF_LAMBDA_BY_PARAMETER = {
     name: 0.08 for name in RBF_ALL_PARAMETER_NAMES[:6]
 }
 RBF_LAMBDA_BY_PARAMETER.update(
     {name: 0.12 for name in RBF_ALL_PARAMETER_NAMES[6:]}
 )
+RBF_LAMBDA_BY_PARAMETER.update({name: 0.10 for name in RBF_DXD_PARAMETER_NAMES})
 RBF_INACTIVE_LAMBDA_BY_PARAMETER = {
     name: 0.12 for name in RBF_ALL_PARAMETER_NAMES[:6]
 }
 RBF_INACTIVE_LAMBDA_BY_PARAMETER.update(
     {name: 0.18 for name in RBF_ALL_PARAMETER_NAMES[6:]}
+)
+RBF_INACTIVE_LAMBDA_BY_PARAMETER.update(
+    {name: 0.15 for name in RBF_DXD_PARAMETER_NAMES}
 )
 RBF_DELTA_MAX_BY_PARAMETER = {
     name: 30.0 for name in RBF_ALL_PARAMETER_NAMES[:6]
@@ -119,17 +136,47 @@ RBF_DELTA_MAX_BY_PARAMETER = {
 RBF_DELTA_MAX_BY_PARAMETER.update(
     {name: 80.0 for name in RBF_ALL_PARAMETER_NAMES[6:]}
 )
+RBF_DELTA_MAX_BY_PARAMETER.update(
+    {
+        "dxd_x": 0.20,
+        "dxd_y": 0.20,
+        "dxd_z": 0.1,
+        "dxd_rx": 0.50,
+        "dxd_ry": 0.50,
+        "dxd_rz": 0.50,
+    }
+)
 RBF_THETA_MIN_BY_PARAMETER = {
     name: 40.0 for name in RBF_ALL_PARAMETER_NAMES[:6]
 }
 RBF_THETA_MIN_BY_PARAMETER.update(
     {name: 120.0 for name in RBF_ALL_PARAMETER_NAMES[6:]}
 )
+RBF_THETA_MIN_BY_PARAMETER.update(
+    {
+        "dxd_x": -0.20,
+        "dxd_y": -0.20,
+        "dxd_z": -0.1,
+        "dxd_rx": -0.50,
+        "dxd_ry": -0.50,
+        "dxd_rz": -0.50,
+    }
+)
 RBF_THETA_MAX_BY_PARAMETER = {
     name: 220.0 for name in RBF_ALL_PARAMETER_NAMES[:6]
 }
 RBF_THETA_MAX_BY_PARAMETER.update(
     {name: 600.0 for name in RBF_ALL_PARAMETER_NAMES[6:]}
+)
+RBF_THETA_MAX_BY_PARAMETER.update(
+    {
+        "dxd_x": 0.20,
+        "dxd_y": 0.20,
+        "dxd_z": 0.1,
+        "dxd_rx": 0.50,
+        "dxd_ry": 0.50,
+        "dxd_rz": 0.50,
+    }
 )
 
 
@@ -139,8 +186,10 @@ def resolve_rbf_parameter_names(parameter_interface):
         return list(RBF_CORE_PARAMETER_NAMES)
     if parameter_interface == "full_12d":
         return list(RBF_ALL_PARAMETER_NAMES)
+    if parameter_interface == "full_18d":
+        return list(RBF_ALL_WITH_DXD_PARAMETER_NAMES)
     raise ValueError(
-        "`RBF_PARAMETER_INTERFACE` must be one of ['core_6d', 'full_12d'], "
+        "`RBF_PARAMETER_INTERFACE` must be one of ['core_6d', 'full_12d', 'full_18d'], "
         f"got {parameter_interface!r}."
     )
 
@@ -172,7 +221,11 @@ def build_default_rbf_parameter_runtime_config(parameter_names):
 
 def build_default_feature_scales(*, feature_dim, use_feature_normalization):
     if bool(use_feature_normalization):
-        return list(RBF_FEATURE_SCALES_P95[:feature_dim])
+        base_scales = list(RBF_FEATURE_SCALES_P95)
+        if len(base_scales) < int(feature_dim):
+            repeat_count = int(np.ceil(int(feature_dim) / max(len(base_scales), 1)))
+            base_scales = (base_scales * repeat_count)[: int(feature_dim)]
+        return [float(value) for value in base_scales[: int(feature_dim)]]
     return [1.0] * int(feature_dim)
 
 
@@ -206,6 +259,15 @@ def build_placeholder_rbf_config(
             ],
             dtype=np.float64,
         )
+    elif feature_dim % 12 == 0:
+        base_12d_widths = np.array(
+            [0.60, 0.60, 0.60, 0.50, 0.50, 0.50, 0.40, 0.40, 0.40, 0.40, 0.40, 0.40],
+            dtype=np.float64,
+        )
+        base_widths = np.tile(
+            base_12d_widths,
+            int(feature_dim // 12),
+        ).reshape(1, feature_dim)
     else:
         base_widths = np.array([[2.0] * feature_dim], dtype=np.float64)
     widths = np.tile(base_widths, (num_basis, 1))
@@ -341,10 +403,16 @@ def _build_vector_column_names(prefix, size):
 
 class RBFInputCsvLogger:
     VECTOR_SPECS = (
+        ("wrench_world", 6),
+        ("controller_state_error_w", 6),
+        ("controller_twist_error_w", 6),
+        ("k_target", 6),
+        ("nominal_d", 6),
         ("rbf_wrench_local", 6),
         ("rbf_actual_twist_local", 6),
         ("rbf_desired_twist_local", 6),
         ("rbf_velocity_error_local", 6),
+        ("rbf_dxd_correction_local", 6),
         ("rbf_feature_z_raw", RBF_FEATURE_DIM),
         ("rbf_feature_z", RBF_FEATURE_DIM),
         ("rbf_contact_norms", 3),
@@ -466,6 +534,18 @@ class RBFInputCsvLogger:
             self._file.close()
 
 
+def compute_nominal_damping_from_k(k_target):
+    k_target = np.asarray(k_target, dtype=np.float64).reshape(6)
+    md = np.asarray(
+        ENV_CONFIG["admittance_controller"].get("md", [5.0] * 6),
+        dtype=np.float64,
+    ).reshape(6)
+    damping_scale = float(ENV_CONFIG.get("admittance_action_damping_scale", 3.5))
+    k_safe = np.maximum(k_target, 1e-6)
+    md_safe = np.maximum(md, 1e-6)
+    return damping_scale * np.sqrt(md_safe * k_safe)
+
+
 def print_csv_logging_preview(csv_logger, row):
     if csv_logger is None or row is None:
         return
@@ -516,6 +596,17 @@ def print_rbf_range_summary(range_tracker):
 def update_rbf_range_tracker(range_tracker, step_info):
     if range_tracker is None or not bool(step_info.get("rbf_enabled", False)):
         return
+    range_tracker.update("wrench_world", step_info.get("wrench_world", np.zeros(6)))
+    range_tracker.update(
+        "controller_state_error_w",
+        step_info.get("controller_state_error_w", np.zeros(6)),
+    )
+    range_tracker.update(
+        "controller_twist_error_w",
+        step_info.get("controller_twist_error_w", np.zeros(6)),
+    )
+    range_tracker.update("k_target", step_info.get("k_target", np.zeros(6)))
+    range_tracker.update("nominal_d", step_info.get("nominal_d", np.zeros(6)))
     range_tracker.update("rbf_wrench_local", step_info.get("rbf_wrench_local", np.zeros(6)))
     range_tracker.update(
         "rbf_actual_twist_local",
@@ -528,6 +619,10 @@ def update_rbf_range_tracker(range_tracker, step_info):
     range_tracker.update(
         "rbf_velocity_error_local",
         step_info.get("rbf_velocity_error_local", np.zeros(6)),
+    )
+    range_tracker.update(
+        "rbf_dxd_correction_local",
+        step_info.get("rbf_dxd_correction_local", np.zeros(6)),
     )
     range_tracker.update(
         "rbf_feature_z_raw",
@@ -585,7 +680,11 @@ ENV_CONFIG = {
     "rbf_admittance_compensation": {
         "enabled": True,  # 保留计算链路和日志。
         "apply_to_control": APPLY_RBF_TO_CONTROL,  # False 表示先只计算 RBF，不真的改动导纳控制参数。
-        "feature_mode": RBF_FEATURE_MODE,  # 改成直接扩维：z = [|wrench_local|, |velocity_error_local|]。
+        "feature_mode": RBF_FEATURE_MODE,  # 5 帧窗口：每帧 z = [|wrench_local|, |velocity_error_local|]。
+        "feature_window_size": RBF_FEATURE_WINDOW_SIZE,
+        "feature_sample_period_sec": RBF_FEATURE_SAMPLE_PERIOD_SEC,
+        "residual_update_period_sec": RBF_RESIDUAL_UPDATE_PERIOD_SEC,
+        "min_contact_age_for_rbf_sec": RBF_MIN_CONTACT_AGE_SEC,
         "feature_scales": build_default_feature_scales(
             feature_dim=RBF_FEATURE_DIM,
             use_feature_normalization=RBF_USE_FEATURE_NORMALIZATION,
@@ -616,7 +715,7 @@ ENV_CONFIG = {
         str(path) for path in RBF_CONFIG_CANDIDATE_PATHS
     ],  # 按顺序尝试加载：on-policy next -> supervised -> cluster。
     "rbf_cluster_config_path": str(RBF_CLUSTER_CONFIG_PATH),  # 旧字段兼容：未设置 rbf_config_paths 时使用。
-    "stop_wrench_norm_threshold": 50,  # 若 `wrench_world` 的范数大于该阈值，则提前停止；None 表示关闭。
+    "stop_wrench_norm_threshold": 80,  # 若 `wrench_world` 的范数大于该阈值，则提前停止；None 表示关闭。
     "stop_vise_eef_world_x_diff_threshold": 0.007,  # 若 world 系下 `abs(vise_x - eef_x)` 小于该阈值，则认为 x 方向已对齐。
     "stop_vise_eef_world_y_diff_threshold": 0.007,  # 若 world 系下 `abs(vise_y - eef_y)` 小于该阈值，则认为 y 方向已对齐。
     "stop_vise_eef_world_z_diff_threshold": 0.005,  # 若 world 系下 `abs(vise_z - eef_z)` 小于该阈值，则提前停止；None 表示关闭。
@@ -797,6 +896,7 @@ def build_real_step_info(info, done, vise_pose_w, action_info=None, obs=None):
     ).reshape(3)
     wrench_world = np.asarray(step_info["wrench_world"], dtype=float).reshape(6)
     velocity_error_w = actual_twist_w - velocity_cmd
+    k_target = np.asarray(step_info.get("k_target", np.zeros(6)), dtype=float).reshape(6)
 
     step_info["done"] = bool(done)
     step_info["raw_velocity_cmd"] = raw_velocity_cmd
@@ -816,6 +916,8 @@ def build_real_step_info(info, done, vise_pose_w, action_info=None, obs=None):
     step_info["actual_qvel_6d"] = actual_qvel_6d
     step_info["actual_pose_fd_linear_w"] = actual_pose_fd_linear_w
     step_info["wrench_world"] = wrench_world
+    step_info["k_target"] = k_target
+    step_info["nominal_d"] = compute_nominal_damping_from_k(k_target)
     step_info["velocity_error_w"] = velocity_error_w
     step_info["cmd_clip_delta"] = velocity_cmd - raw_velocity_cmd
     step_info["cmd_clip_hit"] = np.abs(step_info["cmd_clip_delta"]) > 1e-9

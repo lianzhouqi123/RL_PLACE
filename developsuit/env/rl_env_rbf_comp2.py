@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from collections import deque
+import csv
+from pathlib import Path
 import threading
 import time
 
@@ -241,8 +243,9 @@ class _RBFAdmittanceCompensator:
     The RBF output is applied as a residual on top of the current nominal
     admittance from the RL policy. It is not accumulated across control ticks.
 
-    The internal 12-D parameter vector follows the order:
-    `[Kx, Ky, Kz, Krx, Kry, Krz, Dx, Dy, Dz, Drx, Dry, Drz]`.
+    The internal parameter vector follows the order:
+    `[Kx, Ky, Kz, Krx, Kry, Krz, Dx, Dy, Dz, Drx, Dry, Drz,
+    dxd_x, dxd_y, dxd_z, dxd_rx, dxd_ry, dxd_rz]`.
     """
 
     PARAMETER_NAMES = (
@@ -258,15 +261,25 @@ class _RBFAdmittanceCompensator:
         "drx",
         "dry",
         "drz",
+        "dxd_x",
+        "dxd_y",
+        "dxd_z",
+        "dxd_rx",
+        "dxd_ry",
+        "dxd_rz",
     )
     PARAMETER_INDEX = {
         name: idx for idx, name in enumerate(PARAMETER_NAMES)
     }
     FEATURE_MODE_WEIGHTED_SUM_6D = "weighted_sum_6d"
     FEATURE_MODE_EXPANDED_12D = "expanded_wrench_velocity_error_12d"
+    FEATURE_MODE_WINDOWED_5X12D = "windowed_wrench_velocity_error_5x12d"
+    FEATURE_MODE_WINDOWED_FORCE_5X6D = "windowed_wrench_only_5x6d"
     FEATURE_DIM_BY_MODE = {
         FEATURE_MODE_WEIGHTED_SUM_6D: 6,
         FEATURE_MODE_EXPANDED_12D: 12,
+        FEATURE_MODE_WINDOWED_5X12D: 60,
+        FEATURE_MODE_WINDOWED_FORCE_5X6D: 30,
     }
 
     def __init__(self, config, *, default_kd, default_dd) -> None:
@@ -288,6 +301,42 @@ class _RBFAdmittanceCompensator:
             self.feature_dim,
         )
         self.feature_scales = np.maximum(self.feature_scales, 1e-9)
+        self.window_feature_frame_dim = (
+            6
+            if self.feature_mode == self.FEATURE_MODE_WINDOWED_FORCE_5X6D
+            else 12
+        )
+        self.feature_window_size = int(config.get("feature_window_size", 5))
+        if self.feature_window_size <= 0:
+            raise ValueError("`rbf_admittance_compensation.feature_window_size` must be positive.")
+        if self.feature_mode in {
+            self.FEATURE_MODE_WINDOWED_5X12D,
+            self.FEATURE_MODE_WINDOWED_FORCE_5X6D,
+        }:
+            expected_dim = self.feature_window_size * self.window_feature_frame_dim
+            if self.feature_dim != expected_dim:
+                raise ValueError(
+                    f"`{self.feature_mode}` expects feature_window_size * "
+                    f"{self.window_feature_frame_dim} == feature_dim, got "
+                    f"{self.feature_window_size} * {self.window_feature_frame_dim} "
+                    f"!= {self.feature_dim}."
+                )
+        self.feature_sample_period_sec = _parse_nonnegative_float(
+            config.get("feature_sample_period_sec", 0.005),
+            "rbf_admittance_compensation.feature_sample_period_sec",
+        )
+        self.residual_update_period_sec = _parse_nonnegative_float(
+            config.get("residual_update_period_sec", 0.025),
+            "rbf_admittance_compensation.residual_update_period_sec",
+        )
+        self.min_contact_age_for_rbf_sec = _parse_nonnegative_float(
+            config.get("min_contact_age_for_rbf_sec", 0.025),
+            "rbf_admittance_compensation.min_contact_age_for_rbf_sec",
+        )
+        self.feature_window_frames: list[np.ndarray] = []
+        self.feature_sample_elapsed_sec = 0.0
+        self.residual_update_elapsed_sec = 0.0
+        self.contact_age_sec = 0.0
         self.normalize_basis = bool(config.get("normalize_basis", True))
         self.regress_to_nominal_when_inactive = bool(
             config.get("regress_to_nominal_when_inactive", True)
@@ -411,6 +460,8 @@ class _RBFAdmittanceCompensator:
         self.selected_parameter_names = [
             self.PARAMETER_NAMES[idx] for idx in self.parameter_indices
         ]
+        self.held_delta_theta_raw = np.zeros(self.parameter_dim, dtype=np.float64)
+        self.has_held_delta_theta = False
 
         self.centers = _parse_rbf_matrix(
             config.get("centers", []),
@@ -508,6 +559,7 @@ class _RBFAdmittanceCompensator:
             k_applied=np.asarray(default_kd, dtype=np.float64).reshape(6),
             d_applied=np.asarray(default_dd, dtype=np.float64).reshape(6),
             contact_metrics=self._empty_contact_metrics(),
+            dxd_correction_local=np.zeros(6, dtype=np.float64),
         )
 
     @classmethod
@@ -525,7 +577,7 @@ class _RBFAdmittanceCompensator:
                 idx = int(item)
                 if idx < 0 or idx >= len(cls.PARAMETER_NAMES):
                     raise ValueError(
-                        "RBF parameter index must be within [0, 11], "
+                        "RBF parameter index must be within [0, 17], "
                         f"got {idx}."
                     )
             else:
@@ -545,29 +597,49 @@ class _RBFAdmittanceCompensator:
             return np.zeros(0, dtype=np.float64)
         return _parse_nonnegative_vector(value, name, self.parameter_dim)
 
+    def _selected_dxd_mask(self) -> np.ndarray:
+        return np.asarray(
+            [idx >= 12 for idx in self.parameter_indices],
+            dtype=bool,
+        )
+
+    @staticmethod
+    def _parse_signed_vector(value, *, name: str, size: int) -> np.ndarray:
+        arr = np.asarray(value, dtype=np.float64).reshape(-1)
+        if arr.size == 1:
+            arr = np.full(size, float(arr[0]), dtype=np.float64)
+        if arr.size != size:
+            raise ValueError(f"`{name}` must have length 1 or {size}, got {arr.size}.")
+        if np.any(~np.isfinite(arr)):
+            raise ValueError(f"`{name}` must be finite.")
+        return arr
+
     def _default_theta_bounds(self, *, default_kd, default_dd, lower: bool) -> np.ndarray:
         default_theta_full = np.concatenate(
             [
                 np.asarray(default_kd, dtype=np.float64).reshape(6),
                 np.asarray(default_dd, dtype=np.float64).reshape(6),
+                np.zeros(6, dtype=np.float64),
             ],
             axis=0,
         )
         if lower:
             floor = np.array(
-                [1e-3] * 6 + [1e-3] * 6,
+                [1e-3] * 6 + [1e-3] * 6 + [-0.03] * 3 + [-0.20] * 3,
                 dtype=np.float64,
             )
             default_bound = np.maximum(default_theta_full * 0.25, floor)
+            default_bound[12:] = floor[12:]
         else:
             ceil = np.array(
-                [2000.0] * 6 + [4000.0] * 6,
+                [2000.0] * 6 + [4000.0] * 6 + [0.03] * 3 + [0.20] * 3,
                 dtype=np.float64,
             )
             default_bound = np.minimum(
                 np.maximum(default_theta_full * 4.0, default_theta_full + 1.0),
                 ceil,
             )
+            default_bound[12:] = ceil[12:]
         return default_bound[self.parameter_indices]
 
     def _parse_selected_theta_bounds(
@@ -587,7 +659,11 @@ class _RBFAdmittanceCompensator:
                 default_dd=default_dd,
                 lower=lower,
             )
-        return _parse_nonnegative_vector(value, name, self.parameter_dim)
+        value_arr = self._parse_signed_vector(value, name=name, size=self.parameter_dim)
+        dxd_mask = self._selected_dxd_mask()
+        if np.any(~dxd_mask & (value_arr < 0.0)):
+            raise ValueError(f"`{name}` must be non-negative for K/D parameters.")
+        return value_arr
 
     def reset(self, *, nominal_k, nominal_d) -> None:
         theta_base_full = self._compose_full_theta(nominal_k=nominal_k, nominal_d=nominal_d)
@@ -596,6 +672,12 @@ class _RBFAdmittanceCompensator:
         self.contact_enter_counter = 0
         self.contact_exit_counter = 0
         self.contact_hold_timer_sec = 0.0
+        self.feature_window_frames.clear()
+        self.feature_sample_elapsed_sec = 0.0
+        self.residual_update_elapsed_sec = 0.0
+        self.contact_age_sec = 0.0
+        self.held_delta_theta_raw = np.zeros(self.parameter_dim, dtype=np.float64)
+        self.has_held_delta_theta = False
         self.last_info = self._build_info(
             contact_active=False,
             contact_metrics=self._empty_contact_metrics(),
@@ -615,12 +697,88 @@ class _RBFAdmittanceCompensator:
             d_base=np.asarray(nominal_d, dtype=np.float64).reshape(6),
             k_applied=np.asarray(nominal_k, dtype=np.float64).reshape(6),
             d_applied=np.asarray(nominal_d, dtype=np.float64).reshape(6),
+            dxd_correction_local=np.zeros(6, dtype=np.float64),
         )
 
     def _compose_full_theta(self, *, nominal_k, nominal_d) -> np.ndarray:
         nominal_k = np.asarray(nominal_k, dtype=np.float64).reshape(6)
         nominal_d = np.asarray(nominal_d, dtype=np.float64).reshape(6)
-        return np.concatenate([nominal_k, nominal_d], axis=0)
+        return np.concatenate(
+            [nominal_k, nominal_d, np.zeros(6, dtype=np.float64)],
+            axis=0,
+        )
+
+    def _compute_single_frame_feature_raw(
+        self,
+        *,
+        wrench_local: np.ndarray,
+        velocity_error_local: np.ndarray,
+    ) -> np.ndarray:
+        wrench_local = np.asarray(wrench_local, dtype=np.float64).reshape(6)
+        velocity_error_local = np.asarray(
+            velocity_error_local,
+            dtype=np.float64,
+        ).reshape(6)
+        return np.concatenate(
+            [
+                np.abs(wrench_local),
+                np.abs(velocity_error_local),
+            ],
+            axis=0,
+        ).astype(np.float64, copy=False)
+
+    def _compute_window_feature_frame_raw(
+        self,
+        *,
+        wrench_local: np.ndarray,
+        velocity_error_local: np.ndarray,
+    ) -> np.ndarray:
+        full_frame = self._compute_single_frame_feature_raw(
+            wrench_local=wrench_local,
+            velocity_error_local=velocity_error_local,
+        )
+        if self.feature_mode == self.FEATURE_MODE_WINDOWED_FORCE_5X6D:
+            return full_frame[:6].copy()
+        return full_frame
+
+    def _clear_windowed_feature_state(self) -> None:
+        self.feature_window_frames.clear()
+        self.feature_sample_elapsed_sec = 0.0
+        self.residual_update_elapsed_sec = 0.0
+        self.contact_age_sec = 0.0
+        self.held_delta_theta_raw = np.zeros(self.parameter_dim, dtype=np.float64)
+        self.has_held_delta_theta = False
+
+    def _append_window_feature_frame(self, frame: np.ndarray) -> None:
+        frame = np.asarray(frame, dtype=np.float64).reshape(self.window_feature_frame_dim)
+        self.feature_window_frames.append(frame.copy())
+        overflow = len(self.feature_window_frames) - int(self.feature_window_size)
+        if overflow > 0:
+            del self.feature_window_frames[:overflow]
+
+    def _window_feature_ready(self) -> bool:
+        return (
+            self.feature_mode
+            in {
+                self.FEATURE_MODE_WINDOWED_5X12D,
+                self.FEATURE_MODE_WINDOWED_FORCE_5X6D,
+            }
+            and len(self.feature_window_frames) >= int(self.feature_window_size)
+            and self.contact_age_sec >= self.min_contact_age_for_rbf_sec
+        )
+
+    def _build_window_feature_raw(self, current_frame: np.ndarray) -> np.ndarray:
+        current_frame = np.asarray(
+            current_frame,
+            dtype=np.float64,
+        ).reshape(self.window_feature_frame_dim)
+        frames = list(self.feature_window_frames)
+        if not frames:
+            frames = [current_frame.copy()]
+        while len(frames) < int(self.feature_window_size):
+            frames.insert(0, frames[0].copy())
+        frames = frames[-int(self.feature_window_size):]
+        return np.concatenate(frames, axis=0).astype(np.float64, copy=False)
 
     def _compute_features(
         self,
@@ -649,14 +807,21 @@ class _RBFAdmittanceCompensator:
                 self.torque_weights * np.abs(wrench_local[3:])
                 + self.angular_velocity_weights * np.abs(velocity_error_local[3:])
             )
+        elif self.feature_mode in {
+            self.FEATURE_MODE_WINDOWED_5X12D,
+            self.FEATURE_MODE_WINDOWED_FORCE_5X6D,
+        }:
+            z_raw = self._build_window_feature_raw(
+                self._compute_window_feature_frame_raw(
+                    wrench_local=wrench_local,
+                    velocity_error_local=velocity_error_local,
+                )
+            )
         else:
-            z_raw = np.concatenate(
-                [
-                    np.abs(wrench_local),
-                    np.abs(velocity_error_local),
-                ],
-                axis=0,
-            ).astype(np.float64, copy=False)
+            z_raw = self._compute_single_frame_feature_raw(
+                wrench_local=wrench_local,
+                velocity_error_local=velocity_error_local,
+            )
         z_normalized = z_raw / self.feature_scales
         return z_raw, z_normalized, velocity_error_local
 
@@ -824,6 +989,7 @@ class _RBFAdmittanceCompensator:
         d_base,
         k_applied,
         d_applied,
+        dxd_correction_local,
     ) -> dict:
         theta_selected = np.asarray(theta_selected, dtype=np.float64).reshape(-1)
         theta_base_selected = np.asarray(
@@ -856,6 +1022,13 @@ class _RBFAdmittanceCompensator:
             ),
             "rbf_feature_mode": self.feature_mode,
             "rbf_feature_scales": self.feature_scales.copy(),
+            "rbf_feature_window_size": int(self.feature_window_size),
+            "rbf_feature_window_count": int(len(self.feature_window_frames)),
+            "rbf_feature_window_ready": bool(self._window_feature_ready()),
+            "rbf_contact_age_sec": float(self.contact_age_sec),
+            "rbf_residual_update_period_sec": float(self.residual_update_period_sec),
+            "rbf_feature_sample_period_sec": float(self.feature_sample_period_sec),
+            "rbf_has_held_delta_theta": bool(self.has_held_delta_theta),
             "rbf_parameter_names": tuple(self.selected_parameter_names),
             "rbf_feature_z_raw": np.asarray(
                 z_raw,
@@ -895,6 +1068,10 @@ class _RBFAdmittanceCompensator:
             "rbf_d_base": np.asarray(d_base, dtype=np.float64).reshape(6),
             "rbf_k_applied": np.asarray(k_applied, dtype=np.float64).reshape(6),
             "rbf_d_applied": np.asarray(d_applied, dtype=np.float64).reshape(6),
+            "rbf_dxd_correction_local": np.asarray(
+                dxd_correction_local,
+                dtype=np.float64,
+            ).reshape(6),
         }
 
     def compute(
@@ -907,7 +1084,7 @@ class _RBFAdmittanceCompensator:
         actual_twist_w,
         wrench_world,
         control_dt: float | None = None,
-    ) -> tuple[np.ndarray, np.ndarray, dict]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
         nominal_k = np.asarray(nominal_k, dtype=np.float64).reshape(6)
         nominal_d = np.asarray(nominal_d, dtype=np.float64).reshape(6)
         theta_base_full = self._compose_full_theta(
@@ -939,8 +1116,14 @@ class _RBFAdmittanceCompensator:
                 d_base=nominal_d,
                 k_applied=nominal_k,
                 d_applied=nominal_d,
+                dxd_correction_local=np.zeros(6, dtype=np.float64),
             )
-            return nominal_k.copy(), nominal_d.copy(), self.last_info
+            return (
+                nominal_k.copy(),
+                nominal_d.copy(),
+                np.zeros(6, dtype=np.float64),
+                self.last_info,
+            )
 
         actual_pose_w = np.asarray(actual_pose_w, dtype=np.float64).reshape(7)
         actual_twist_w = np.asarray(actual_twist_w, dtype=np.float64).reshape(6)
@@ -952,16 +1135,64 @@ class _RBFAdmittanceCompensator:
             desired_twist_local,
             dtype=np.float64,
         ).reshape(6)
-        z_raw, z_normalized, velocity_error_local = self._compute_features(
-            desired_twist_local=desired_twist_local,
-            actual_twist_local=actual_twist_local,
+        velocity_error_local = desired_twist_local - actual_twist_local
+        full_current_feature_frame_raw = self._compute_single_frame_feature_raw(
             wrench_local=wrench_local,
+            velocity_error_local=velocity_error_local,
         )
+        current_feature_frame_raw = (
+            full_current_feature_frame_raw[:6].copy()
+            if self.feature_mode == self.FEATURE_MODE_WINDOWED_FORCE_5X6D
+            else full_current_feature_frame_raw
+        )
+        if self.feature_mode in {
+            self.FEATURE_MODE_WINDOWED_5X12D,
+            self.FEATURE_MODE_WINDOWED_FORCE_5X6D,
+        }:
+            z_raw_for_contact = current_feature_frame_raw
+        else:
+            z_raw_for_contact, _, _ = self._compute_features(
+                desired_twist_local=desired_twist_local,
+                actual_twist_local=actual_twist_local,
+                wrench_local=wrench_local,
+            )
         contact_active, contact_metrics = self._update_contact_state(
             wrench_local=wrench_local,
-            z_raw=z_raw,
+            z_raw=z_raw_for_contact,
             control_dt=control_dt,
         )
+        if self.feature_mode in {
+            self.FEATURE_MODE_WINDOWED_5X12D,
+            self.FEATURE_MODE_WINDOWED_FORCE_5X6D,
+        }:
+            dt_sec = 0.0 if control_dt is None else max(float(control_dt), 0.0)
+            if contact_active:
+                self.contact_age_sec += dt_sec
+                self.feature_sample_elapsed_sec += dt_sec
+                should_sample = (
+                    not self.feature_window_frames
+                    or self.feature_sample_period_sec <= 0.0
+                    or self.feature_sample_elapsed_sec
+                    >= self.feature_sample_period_sec - 1e-12
+                )
+                if should_sample:
+                    self._append_window_feature_frame(current_feature_frame_raw)
+                    if self.feature_sample_period_sec > 0.0:
+                        self.feature_sample_elapsed_sec = max(
+                            0.0,
+                            self.feature_sample_elapsed_sec - self.feature_sample_period_sec,
+                        )
+                z_raw = self._build_window_feature_raw(current_feature_frame_raw)
+            else:
+                self._clear_windowed_feature_state()
+                z_raw = self._build_window_feature_raw(current_feature_frame_raw)
+            z_normalized = z_raw / self.feature_scales
+        else:
+            z_raw, z_normalized, velocity_error_local = self._compute_features(
+                desired_twist_local=desired_twist_local,
+                actual_twist_local=actual_twist_local,
+                wrench_local=wrench_local,
+            )
         psi = self._compute_psi(z_normalized)
         phi = (
             self.weights.T @ psi
@@ -969,7 +1200,39 @@ class _RBFAdmittanceCompensator:
             else np.zeros(self.parameter_dim, dtype=np.float64)
         )
 
-        if self.enabled and contact_active:
+        if self.feature_mode in {
+            self.FEATURE_MODE_WINDOWED_5X12D,
+            self.FEATURE_MODE_WINDOWED_FORCE_5X6D,
+        }:
+            if contact_active and self._window_feature_ready():
+                self.residual_update_elapsed_sec += (
+                    0.0 if control_dt is None else max(float(control_dt), 0.0)
+                )
+                should_refresh = (
+                    not self.has_held_delta_theta
+                    or self.residual_update_period_sec <= 0.0
+                    or self.residual_update_elapsed_sec
+                    >= self.residual_update_period_sec - 1e-12
+                )
+                if self.enabled and should_refresh:
+                    self.held_delta_theta_raw = self.gamma * phi
+                    self.has_held_delta_theta = True
+                    if self.residual_update_period_sec > 0.0:
+                        self.residual_update_elapsed_sec = max(
+                            0.0,
+                            self.residual_update_elapsed_sec - self.residual_update_period_sec,
+                        )
+                delta_theta_raw = (
+                    self.held_delta_theta_raw.copy()
+                    if self.enabled and self.has_held_delta_theta
+                    else np.zeros(self.parameter_dim, dtype=np.float64)
+                )
+            else:
+                self.held_delta_theta_raw = np.zeros(self.parameter_dim, dtype=np.float64)
+                self.has_held_delta_theta = False
+                self.residual_update_elapsed_sec = 0.0
+                delta_theta_raw = np.zeros(self.parameter_dim, dtype=np.float64)
+        elif self.enabled and contact_active:
             delta_theta_raw = self.gamma * phi
         else:
             delta_theta_raw = np.zeros(self.parameter_dim, dtype=np.float64)
@@ -985,7 +1248,8 @@ class _RBFAdmittanceCompensator:
         theta_full = theta_base_full.copy()
         theta_full[self.parameter_indices] = theta_selected_next
         k_applied = theta_full[:6].copy()
-        d_applied = theta_full[6:].copy()
+        d_applied = theta_full[6:12].copy()
+        dxd_correction_local = theta_full[12:18].copy()
         self.last_info = self._build_info(
             contact_active=contact_active,
             contact_metrics=contact_metrics,
@@ -1005,8 +1269,9 @@ class _RBFAdmittanceCompensator:
             d_base=nominal_d,
             k_applied=k_applied,
             d_applied=d_applied,
+            dxd_correction_local=dxd_correction_local,
         )
-        return k_applied, d_applied, self.last_info
+        return k_applied, d_applied, dxd_correction_local, self.last_info
 
 
 class Env(BaseEnv):
@@ -1205,6 +1470,54 @@ class Env(BaseEnv):
         self.execution_error_compensation_max_6d = (
             self.execution_error_compensation_max_mps_xyz
         )
+        damping_gain_cfg = config.get(
+            "execution_error_compensation_damping_gain_xyz",
+            config.get("execution_error_compensation_damping_gain", 0.0),
+        )
+        self.execution_error_compensation_damping_gain_xyz = (
+            _parse_execution_error_compensation_vector(
+                damping_gain_cfg,
+                "execution_error_compensation_damping_gain_xyz",
+            )
+        )
+        integral_gain_cfg = config.get(
+            "execution_error_compensation_integral_gain_xyz",
+            config.get("execution_error_compensation_integral_gain", 0.0),
+        )
+        self.execution_error_compensation_integral_gain_xyz = (
+            _parse_execution_error_compensation_vector(
+                integral_gain_cfg,
+                "execution_error_compensation_integral_gain_xyz",
+            )
+        )
+        integral_limit_cfg = config.get(
+            "execution_error_compensation_integral_limit_xyz",
+            config.get("execution_error_compensation_integral_limit", 0.0),
+        )
+        self.execution_error_compensation_integral_limit_xyz = (
+            _parse_execution_error_compensation_vector(
+                integral_limit_cfg,
+                "execution_error_compensation_integral_limit_xyz",
+            )
+        )
+        self.execution_error_compensation_integral_leak = max(
+            float(config.get("execution_error_compensation_integral_leak", 0.0)),
+            0.0,
+        )
+        self.execution_error_compensation_reset_integral_during_contact = bool(
+            config.get("execution_error_compensation_reset_integral_during_contact", True)
+        )
+        self.execution_error_compensation_integral = np.zeros(6, dtype=np.float64)
+        self.execution_error_compensation_mode = str(
+            config.get("execution_error_compensation_mode", "input_velocity")
+        ).strip().lower()
+        valid_execution_compensation_modes = {"input_velocity", "controller_output"}
+        if self.execution_error_compensation_mode not in valid_execution_compensation_modes:
+            raise ValueError(
+                "`execution_error_compensation_mode` must be one of "
+                f"{sorted(valid_execution_compensation_modes)}, got "
+                f"{self.execution_error_compensation_mode!r}."
+            )
         self.execution_error_compensation_clip_to_action_range = bool(
             config.get("execution_error_compensation_clip_to_action_range", True)
         )
@@ -1259,6 +1572,13 @@ class Env(BaseEnv):
             dtype=np.float64,
         ).reshape(7)
         self.vise_pose_w[3:] = _normalize_quat_wxyz(self.vise_pose_w[3:])
+        self.nominal_vise_pose_w = np.asarray(
+            config.get("nominal_vise_pose_w", self.vise_pose_w),
+            dtype=np.float64,
+        ).reshape(7)
+        self.nominal_vise_pose_w[3:] = _normalize_quat_wxyz(
+            self.nominal_vise_pose_w[3:]
+        )
 
         default_action_min = np.full(self.action_dim, -0.05, dtype=np.float64)
         default_action_max = np.full(self.action_dim, 0.05, dtype=np.float64)
@@ -1358,6 +1678,21 @@ class Env(BaseEnv):
         self._latest_applied_target_seq = 0
         self._latest_applied_target_iteration = 0
         self._servo_iteration = 0
+        self._servo_trace_session_index = 0
+        self.servo_loop_trace_enabled = bool(
+            config.get("servo_loop_trace_enabled", False)
+        )
+        self.servo_loop_trace_path = config.get("servo_loop_trace_path", None)
+        self.servo_loop_trace_decimation = max(
+            1,
+            int(config.get("servo_loop_trace_decimation", 1)),
+        )
+        self.servo_loop_trace_label = str(
+            config.get("servo_loop_trace_label", "")
+        )
+        self._servo_trace_file = None
+        self._servo_trace_writer = None
+        self._servo_trace_lock = threading.Lock()
         self._servo_dt_records = deque(
             maxlen=max(1000, self.rl_micro_steps * max(self.step_max, 100))
         )
@@ -1368,6 +1703,7 @@ class Env(BaseEnv):
             target_velocity_cmd=np.zeros(6, dtype=np.float64),
             raw_target_velocity_cmd=np.zeros(6, dtype=np.float64),
             execution_velocity_compensation=np.zeros(6, dtype=np.float64),
+            execution_error_compensation_integral=np.zeros(6, dtype=np.float64),
             command_pose_w=None,
             actual_pose_w=None,
             actual_twist_w=None,
@@ -1397,6 +1733,7 @@ class Env(BaseEnv):
             rotational_speed_clip_active=False,
             rbf_debug=self.rbf_admittance_compensator.last_info,
         )
+        self._init_servo_loop_trace()
         self._last_actual_pose_w = None
         self._last_actual_pose_time_sec = None
         self._warned_missing_qvel_feedback = False
@@ -1453,6 +1790,7 @@ class Env(BaseEnv):
         self._sync_controller_state_from_robot(reset_timing=True)
         self.last_action_dxd.fill(0.0)
         self.last_action_k = self.default_kd.copy()
+        self.execution_error_compensation_integral.fill(0.0)
         self.eef_dn_controller.set_gains(dd=self.default_dd, kd=self.default_kd)
         self.rbf_admittance_compensator.reset(
             nominal_k=self.default_kd,
@@ -1856,6 +2194,13 @@ class Env(BaseEnv):
             "execution_velocity_compensation": np.asarray(
                 servo_info.get(
                     "execution_velocity_compensation",
+                    np.zeros(6, dtype=np.float64),
+                ),
+                dtype=np.float64,
+            ).reshape(6),
+            "execution_error_compensation_integral": np.asarray(
+                servo_info.get(
+                    "execution_error_compensation_integral",
                     np.zeros(6, dtype=np.float64),
                 ),
                 dtype=np.float64,
@@ -2302,13 +2647,20 @@ class Env(BaseEnv):
         self,
         *,
         feedback_state: dict | None,
-        previous_command_pose_w,
+        previous_command_pose_w=None,
+        controller_state_w=None,
+        controller_twist_w=None,
+        dt: float | None = None,
     ) -> np.ndarray:
         compensation = np.zeros(6, dtype=np.float64)
+        active_gain = (
+            np.any(self.execution_error_compensation_gain_xyz > 0.0)
+            or np.any(self.execution_error_compensation_damping_gain_xyz > 0.0)
+            or np.any(self.execution_error_compensation_integral_gain_xyz > 0.0)
+        )
         if (
             feedback_state is None
-            or previous_command_pose_w is None
-            or np.all(self.execution_error_compensation_gain_xyz <= 0.0)
+            or not active_gain
             or np.all(self.execution_error_compensation_max_mps_xyz <= 0.0)
         ):
             return compensation
@@ -2316,29 +2668,77 @@ class Env(BaseEnv):
             self.execution_error_compensation_disable_during_contact
             and self.rbf_admittance_compensator.contact_state_active
         ):
+            if self.execution_error_compensation_reset_integral_during_contact:
+                self.execution_error_compensation_integral.fill(0.0)
             return compensation
 
-        previous_command_pose_w = np.asarray(
-            previous_command_pose_w,
-            dtype=np.float64,
-        ).reshape(7)
         actual_pose_w = np.asarray(
             feedback_state["actual_pose_w"],
             dtype=np.float64,
         ).reshape(7)
-        command_pose_pos_err_w = previous_command_pose_w[:3] - actual_pose_w[:3]
-        rot_command_world_from_local = quat2mat_wxyz(previous_command_pose_w[3:])
+        actual_twist_w = np.asarray(
+            feedback_state.get("actual_twist_w", np.zeros(6, dtype=np.float64)),
+            dtype=np.float64,
+        ).reshape(6)
+
+        if self.execution_error_compensation_mode == "controller_output":
+            if controller_state_w is None or controller_twist_w is None:
+                return compensation
+            controller_state_w = np.asarray(
+                controller_state_w,
+                dtype=np.float64,
+            ).reshape(6)
+            controller_twist_w = np.asarray(
+                controller_twist_w,
+                dtype=np.float64,
+            ).reshape(6)
+            target_pose_w = _state_to_pose_wxyz(controller_state_w)
+            pose_pos_err_w = controller_state_w[:3] - actual_pose_w[:3]
+            rot_target_world_from_local = quat2mat_wxyz(target_pose_w[3:])
+            twist_err_w = controller_twist_w - actual_twist_w
+        else:
+            if previous_command_pose_w is None:
+                return compensation
+            target_pose_w = np.asarray(
+                previous_command_pose_w,
+                dtype=np.float64,
+            ).reshape(7)
+            pose_pos_err_w = target_pose_w[:3] - actual_pose_w[:3]
+            rot_target_world_from_local = quat2mat_wxyz(target_pose_w[3:])
+            twist_err_w = np.zeros(6, dtype=np.float64)
+
         rot_actual_world_from_local = quat2mat_wxyz(actual_pose_w[3:])
         rot_err_world = (
-            rot_command_world_from_local @ rot_actual_world_from_local.T
+            rot_target_world_from_local @ rot_actual_world_from_local.T
         )
-        command_pose_rot_err_w = _quat_wxyz_to_rotvec(mat2quat_wxyz(rot_err_world))
-        command_pose_err_w = np.concatenate(
-            [command_pose_pos_err_w, command_pose_rot_err_w],
+        pose_rot_err_w = _quat_wxyz_to_rotvec(mat2quat_wxyz(rot_err_world))
+        pose_err_w = np.concatenate(
+            [pose_pos_err_w, pose_rot_err_w],
             axis=0,
         )
+        if (
+            np.any(self.execution_error_compensation_integral_gain_xyz > 0.0)
+            and np.any(self.execution_error_compensation_integral_limit_xyz > 0.0)
+        ):
+            dt_sec = 0.0 if dt is None else max(float(dt), 0.0)
+            if dt_sec > 0.0:
+                if self.execution_error_compensation_integral_leak > 0.0:
+                    leak_scale = max(
+                        0.0,
+                        1.0 - self.execution_error_compensation_integral_leak * dt_sec,
+                    )
+                    self.execution_error_compensation_integral *= leak_scale
+                self.execution_error_compensation_integral += pose_err_w * dt_sec
+                self.execution_error_compensation_integral = np.clip(
+                    self.execution_error_compensation_integral,
+                    -self.execution_error_compensation_integral_limit_xyz,
+                    self.execution_error_compensation_integral_limit_xyz,
+                )
         compensation = (
-            self.execution_error_compensation_gain_xyz * command_pose_err_w
+            self.execution_error_compensation_gain_xyz * pose_err_w
+            + self.execution_error_compensation_damping_gain_xyz * twist_err_w
+            + self.execution_error_compensation_integral_gain_xyz
+            * self.execution_error_compensation_integral
         )
         compensation = np.clip(
             compensation,
@@ -2467,6 +2867,263 @@ class Env(BaseEnv):
             "pose_minus_qvel_time_sec": float(pose_minus_qvel_time_sec),
         }
 
+    @staticmethod
+    def _servo_trace_vector_columns(prefix: str, size: int) -> list[str]:
+        return [f"{prefix}_{idx}" for idx in range(size)]
+
+    def _build_servo_loop_trace_fieldnames(self) -> list[str]:
+        fieldnames = [
+            "timestamp_perf_sec",
+            "servo_trace_session",
+            "trace_label",
+            "servo_iteration",
+            "applied_target_seq",
+            "applied_target_iteration",
+            "control_dt_sec",
+            "raw_dt_sec",
+            "online_adm_opt_contact_active",
+            "rbf_contact_state",
+            "online_adm_opt_alpha_c",
+            "online_adm_opt_force_norm",
+            "wrench_world_norm",
+            "actual_minus_nominal_vise_linear_norm",
+            "actual_minus_nominal_vise_angular_norm",
+            "actual_minus_nominal_vise_6d_norm",
+            "actual_minus_xc_linear_norm",
+            "actual_minus_xc_angular_norm",
+            "actual_minus_xc_6d_norm",
+            "xc_minus_xd_linear_norm",
+            "xc_minus_xd_angular_norm",
+            "controller_minus_actual_twist_linear_norm",
+            "controller_minus_actual_twist_angular_norm",
+            "execution_velocity_compensation_linear_norm",
+            "execution_velocity_compensation_angular_norm",
+            "ik_fail",
+            "servo_error",
+        ]
+        vector_specs = (
+            ("actual_state_w", 6),
+            ("nominal_vise_state_w", 6),
+            ("actual_minus_nominal_vise", 6),
+            ("controller_state_w", 6),
+            ("desired_state_limited_w", 6),
+            ("actual_minus_xc", 6),
+            ("xc_minus_xd", 6),
+            ("actual_twist_w", 6),
+            ("controller_twist_w", 6),
+            ("controller_minus_actual_twist", 6),
+            ("raw_target_velocity_cmd", 6),
+            ("target_velocity_cmd", 6),
+            ("execution_velocity_compensation", 6),
+            ("execution_error_compensation_integral", 6),
+            ("wrench_world", 6),
+            ("k_target", 6),
+            ("k_applied", 6),
+            ("online_adm_opt_delta_k", 6),
+            ("online_adm_opt_delta_d", 6),
+            ("online_adm_opt_k_applied", 6),
+            ("online_adm_opt_d_applied", 6),
+        )
+        for prefix, size in vector_specs:
+            fieldnames.extend(self._servo_trace_vector_columns(prefix, size))
+        return fieldnames
+
+    def _init_servo_loop_trace(self) -> None:
+        if not self.servo_loop_trace_enabled:
+            return
+        if self.servo_loop_trace_path is None or str(self.servo_loop_trace_path) == "":
+            self.servo_loop_trace_enabled = False
+            return
+
+        path = Path(self.servo_loop_trace_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._servo_trace_file = open(
+            path,
+            "w",
+            newline="",
+            encoding="utf-8",
+            buffering=1,
+        )
+        self._servo_trace_writer = csv.DictWriter(
+            self._servo_trace_file,
+            fieldnames=self._build_servo_loop_trace_fieldnames(),
+        )
+        self._servo_trace_writer.writeheader()
+
+    @staticmethod
+    def _servo_trace_vec(value, size: int) -> np.ndarray:
+        try:
+            arr = np.asarray(value, dtype=np.float64).reshape(-1)
+        except Exception:
+            arr = np.zeros(0, dtype=np.float64)
+        if arr.size < size:
+            padded = np.zeros(size, dtype=np.float64)
+            padded[: arr.size] = arr
+            return padded
+        return arr[:size].astype(np.float64, copy=False)
+
+    def _write_servo_loop_trace(self, servo_info: dict) -> None:
+        if not self.servo_loop_trace_enabled or self._servo_trace_writer is None:
+            return
+        servo_iteration = int(servo_info.get("servo_iteration", 0))
+        if servo_iteration % self.servo_loop_trace_decimation != 0:
+            return
+
+        try:
+            actual_pose_w = self._servo_trace_vec(servo_info.get("actual_pose_w"), 7)
+            actual_state_w = (
+                np.zeros(6, dtype=np.float64)
+                if np.linalg.norm(actual_pose_w[3:]) <= 1e-12
+                else _pose_wxyz_to_state(actual_pose_w)
+            )
+            nominal_vise_pose_w = np.asarray(
+                self.nominal_vise_pose_w,
+                dtype=np.float64,
+            ).reshape(7)
+            nominal_vise_state_w = _pose_wxyz_to_state(nominal_vise_pose_w)
+            controller_state_w = self._servo_trace_vec(
+                servo_info.get("controller_state_w"),
+                6,
+            )
+            desired_state_limited_w = self._servo_trace_vec(
+                servo_info.get("desired_state_limited_w"),
+                6,
+            )
+            actual_twist_w = self._servo_trace_vec(
+                servo_info.get("actual_twist_w"),
+                6,
+            )
+            controller_twist_w = self._servo_trace_vec(
+                servo_info.get("controller_twist_w"),
+                6,
+            )
+            actual_minus_nominal_vise = actual_state_w - nominal_vise_state_w
+            actual_minus_xc = actual_state_w - controller_state_w
+            xc_minus_xd = controller_state_w - desired_state_limited_w
+            controller_minus_actual_twist = controller_twist_w - actual_twist_w
+            execution_velocity_compensation = self._servo_trace_vec(
+                servo_info.get("execution_velocity_compensation"),
+                6,
+            )
+            wrench_world = self._servo_trace_vec(servo_info.get("wrench_world"), 6)
+
+            row = {
+                "timestamp_perf_sec": float(time.perf_counter()),
+                "servo_trace_session": int(self._servo_trace_session_index),
+                "trace_label": str(self.servo_loop_trace_label),
+                "servo_iteration": servo_iteration,
+                "applied_target_seq": int(servo_info.get("applied_target_seq", 0)),
+                "applied_target_iteration": int(
+                    servo_info.get("applied_target_iteration", 0)
+                ),
+                "control_dt_sec": float(servo_info.get("control_dt_sec", 0.0)),
+                "raw_dt_sec": float(servo_info.get("raw_dt_sec", 0.0)),
+                "online_adm_opt_contact_active": int(
+                    bool(servo_info.get("online_adm_opt_contact_active", False))
+                ),
+                "rbf_contact_state": int(bool(servo_info.get("rbf_contact_state", False))),
+                "online_adm_opt_alpha_c": float(
+                    servo_info.get("online_adm_opt_alpha_c", 0.0)
+                ),
+                "online_adm_opt_force_norm": float(
+                    servo_info.get("online_adm_opt_force_norm", 0.0)
+                ),
+                "wrench_world_norm": float(np.linalg.norm(wrench_world)),
+                "actual_minus_nominal_vise_linear_norm": float(
+                    np.linalg.norm(actual_minus_nominal_vise[:3])
+                ),
+                "actual_minus_nominal_vise_angular_norm": float(
+                    np.linalg.norm(actual_minus_nominal_vise[3:])
+                ),
+                "actual_minus_nominal_vise_6d_norm": float(
+                    np.linalg.norm(actual_minus_nominal_vise)
+                ),
+                "actual_minus_xc_linear_norm": float(np.linalg.norm(actual_minus_xc[:3])),
+                "actual_minus_xc_angular_norm": float(np.linalg.norm(actual_minus_xc[3:])),
+                "actual_minus_xc_6d_norm": float(np.linalg.norm(actual_minus_xc)),
+                "xc_minus_xd_linear_norm": float(np.linalg.norm(xc_minus_xd[:3])),
+                "xc_minus_xd_angular_norm": float(np.linalg.norm(xc_minus_xd[3:])),
+                "controller_minus_actual_twist_linear_norm": float(
+                    np.linalg.norm(controller_minus_actual_twist[:3])
+                ),
+                "controller_minus_actual_twist_angular_norm": float(
+                    np.linalg.norm(controller_minus_actual_twist[3:])
+                ),
+                "execution_velocity_compensation_linear_norm": float(
+                    np.linalg.norm(execution_velocity_compensation[:3])
+                ),
+                "execution_velocity_compensation_angular_norm": float(
+                    np.linalg.norm(execution_velocity_compensation[3:])
+                ),
+                "ik_fail": int(bool(servo_info.get("ik_fail", False))),
+                "servo_error": str(servo_info.get("servo_error", "")),
+            }
+
+            vector_values = {
+                "actual_state_w": actual_state_w,
+                "nominal_vise_state_w": nominal_vise_state_w,
+                "actual_minus_nominal_vise": actual_minus_nominal_vise,
+                "controller_state_w": controller_state_w,
+                "desired_state_limited_w": desired_state_limited_w,
+                "actual_minus_xc": actual_minus_xc,
+                "xc_minus_xd": xc_minus_xd,
+                "actual_twist_w": actual_twist_w,
+                "controller_twist_w": controller_twist_w,
+                "controller_minus_actual_twist": controller_minus_actual_twist,
+                "raw_target_velocity_cmd": self._servo_trace_vec(
+                    servo_info.get("raw_target_velocity_cmd"),
+                    6,
+                ),
+                "target_velocity_cmd": self._servo_trace_vec(
+                    servo_info.get("target_velocity_cmd"),
+                    6,
+                ),
+                "execution_velocity_compensation": execution_velocity_compensation,
+                "execution_error_compensation_integral": self._servo_trace_vec(
+                    servo_info.get("execution_error_compensation_integral"),
+                    6,
+                ),
+                "wrench_world": wrench_world,
+                "k_target": self._servo_trace_vec(servo_info.get("k_target"), 6),
+                "k_applied": self._servo_trace_vec(servo_info.get("k_applied"), 6),
+                "online_adm_opt_delta_k": self._servo_trace_vec(
+                    servo_info.get("online_adm_opt_delta_k"),
+                    6,
+                ),
+                "online_adm_opt_delta_d": self._servo_trace_vec(
+                    servo_info.get("online_adm_opt_delta_d"),
+                    6,
+                ),
+                "online_adm_opt_k_applied": self._servo_trace_vec(
+                    servo_info.get("online_adm_opt_k_applied"),
+                    6,
+                ),
+                "online_adm_opt_d_applied": self._servo_trace_vec(
+                    servo_info.get("online_adm_opt_d_applied"),
+                    6,
+                ),
+            }
+            for prefix, values in vector_values.items():
+                for idx, value in enumerate(np.asarray(values, dtype=np.float64).reshape(6)):
+                    row[f"{prefix}_{idx}"] = float(value)
+
+            with self._servo_trace_lock:
+                self._servo_trace_writer.writerow(row)
+        except Exception as exc:  # noqa: BLE001
+            self.servo_loop_trace_enabled = False
+            print(f"[servo_loop_trace] disabled after write failure: {exc}")
+
+    def _close_servo_loop_trace(self) -> None:
+        with self._servo_trace_lock:
+            if self._servo_trace_file is None:
+                return
+            try:
+                self._servo_trace_file.flush()
+                self._servo_trace_file.close()
+            finally:
+                self._servo_trace_file = None
+                self._servo_trace_writer = None
+
     def start_servo(self, *, sync_from_robot: bool = True) -> None:
         if sync_from_robot or not self._controller_initialized:
             self._sync_controller_state_from_robot(reset_timing=True)
@@ -2483,6 +3140,7 @@ class Env(BaseEnv):
             self._latest_applied_target_seq = self._target_velocity_seq
             self._latest_applied_target_iteration = 0
             self._servo_iteration = 0
+            self._servo_trace_session_index += 1
             self._servo_dt_records.clear()
             self._last_actual_pose_w = None
             self._last_actual_pose_time_sec = None
@@ -2497,6 +3155,7 @@ class Env(BaseEnv):
                 target_velocity_cmd=self._target_velocity_cmd.copy(),
                 raw_target_velocity_cmd=self._target_velocity_cmd.copy(),
                 execution_velocity_compensation=np.zeros(6, dtype=np.float64),
+                execution_error_compensation_integral=self.execution_error_compensation_integral.copy(),
                 command_pose_w=_state_to_pose_wxyz(self.xd),
                 actual_pose_w=feedback_state["actual_pose_w"],
                 actual_twist_w=feedback_state["actual_twist_w"],
@@ -2613,12 +3272,19 @@ class Env(BaseEnv):
                         feedback_state=feedback_state_for_transform,
                     )
                 )
-                execution_velocity_compensation_world = (
-                    self._compute_execution_velocity_compensation(
-                        feedback_state=self._latest_feedback_state_for_compensation,
-                        previous_command_pose_w=previous_command_pose_w,
+                if self.execution_error_compensation_mode == "input_velocity":
+                    execution_velocity_compensation_world = (
+                        self._compute_execution_velocity_compensation(
+                            feedback_state=self._latest_feedback_state_for_compensation,
+                            previous_command_pose_w=previous_command_pose_w,
+                            dt=control_dt,
+                        )
                     )
-                )
+                else:
+                    execution_velocity_compensation_world = np.zeros(
+                        6,
+                        dtype=np.float64,
+                    )
                 execution_velocity_compensation_local = _rotate_spatial_to_local(
                     rot_world_from_local,
                     execution_velocity_compensation_world,
@@ -2630,10 +3296,6 @@ class Env(BaseEnv):
                     compensated_target_velocity_cmd_local = self._clip_velocity_action(
                         compensated_target_velocity_cmd_local
                     )
-                compensated_target_velocity_cmd = _rotate_spatial_to_world(
-                    rot_world_from_local,
-                    compensated_target_velocity_cmd_local,
-                )
                 wrench_world = self._get_wrench_world_filtered_clean()
                 self.ctrl_f_ext_filtered = (
                     self.ctrl_alpha * wrench_world
@@ -2642,9 +3304,15 @@ class Env(BaseEnv):
                 if feedback_state_for_transform is None:
                     rbf_k_applied = target_kd.copy()
                     rbf_d_applied = target_dd.copy()
+                    rbf_dxd_correction_local = np.zeros(6, dtype=np.float64)
                     rbf_debug = self.rbf_admittance_compensator.last_info
                 else:
-                    rbf_k_applied, rbf_d_applied, rbf_debug = (
+                    (
+                        rbf_k_applied,
+                        rbf_d_applied,
+                        rbf_dxd_correction_local,
+                        rbf_debug,
+                    ) = (
                         self.rbf_admittance_compensator.compute(
                             nominal_k=target_kd,
                             nominal_d=target_dd,
@@ -2655,6 +3323,24 @@ class Env(BaseEnv):
                             control_dt=control_dt,
                         )
                     )
+                if (
+                    self.admittance_compensation_mode == "rbf"
+                    and self.rbf_admittance_compensator.apply_to_control
+                ):
+                    compensated_target_velocity_cmd_local = (
+                        compensated_target_velocity_cmd_local
+                        + np.asarray(
+                            rbf_dxd_correction_local,
+                            dtype=np.float64,
+                        ).reshape(6)
+                    )
+                    compensated_target_velocity_cmd_local = self._clip_velocity_action(
+                        compensated_target_velocity_cmd_local
+                    )
+                compensated_target_velocity_cmd = _rotate_spatial_to_world(
+                    rot_world_from_local,
+                    compensated_target_velocity_cmd_local,
+                )
                 opt_k_applied, opt_d_applied, opt_debug = (
                     self._compute_online_admittance_optimized_gains(
                         target_kd=target_kd,
@@ -2721,7 +3407,25 @@ class Env(BaseEnv):
                     )
                     self.xd = limited_target.copy()
                     self.dxd = compensated_target_velocity_cmd.copy()
-                    command_pose_w = _state_to_pose_wxyz(compliant_state)
+                    controller_twist_for_compensation = (
+                        self.eef_dn_controller.x_c_dot.copy()
+                    )
+                    if self.execution_error_compensation_mode == "controller_output":
+                        execution_velocity_compensation_world = (
+                            self._compute_execution_velocity_compensation(
+                                feedback_state=feedback_state_for_transform,
+                                controller_state_w=compliant_state,
+                                controller_twist_w=controller_twist_for_compensation,
+                                dt=control_dt,
+                            )
+                        )
+                        compliant_command_state = (
+                            compliant_state
+                            + execution_velocity_compensation_world * control_dt
+                        )
+                    else:
+                        compliant_command_state = compliant_state
+                    command_pose_w = _state_to_pose_wxyz(compliant_command_state)
 
                     command_pose_b = self.pose_world_to_base_wxyz(command_pose_w)
                     command_tcp_pose_b = _translate_pose_along_local_z_wxyz(
@@ -2811,6 +3515,7 @@ class Env(BaseEnv):
                     target_velocity_cmd=compensated_target_velocity_cmd,
                     raw_target_velocity_cmd=target_velocity_cmd_local,
                     execution_velocity_compensation=execution_velocity_compensation_world,
+                    execution_error_compensation_integral=self.execution_error_compensation_integral.copy(),
                     command_pose_w=command_pose_w,
                     actual_pose_w=actual_pose_w,
                     actual_twist_w=actual_twist_w,
@@ -2855,6 +3560,7 @@ class Env(BaseEnv):
                     )
                     self._servo_condition.notify_all()
 
+                self._write_servo_loop_trace(servo_info)
                 self.last_action_dxd = target_velocity_cmd_local.copy()
                 last_tick = tick
                 next_tick += self.admittance_dt
@@ -2951,6 +3657,7 @@ class Env(BaseEnv):
         target_velocity_cmd,
         raw_target_velocity_cmd,
         execution_velocity_compensation,
+        execution_error_compensation_integral,
         command_pose_w,
         actual_pose_w,
         actual_twist_w,
@@ -2997,6 +3704,14 @@ class Env(BaseEnv):
             ).reshape(6),
             "execution_velocity_compensation": np.asarray(
                 execution_velocity_compensation,
+                dtype=np.float64,
+            ).reshape(6),
+            "execution_error_compensation_integral": np.asarray(
+                (
+                    self.execution_error_compensation_integral
+                    if execution_error_compensation_integral is None
+                    else execution_error_compensation_integral
+                ),
                 dtype=np.float64,
             ).reshape(6),
             "command_pose_w": (
@@ -3177,6 +3892,7 @@ class Env(BaseEnv):
         except Exception as exc:
             print(f"[RLEnv.close] stop_and_hold failed: {exc}")
         finally:
+            self._close_servo_loop_trace()
             super().close()
 
     @property

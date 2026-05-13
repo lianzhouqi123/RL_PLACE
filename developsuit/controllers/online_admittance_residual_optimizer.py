@@ -55,6 +55,8 @@ class OnlineAdmittanceOptimizerConfig:
     force_buffer_duration_sec: float | None = None
     force_buffer_max_samples: int = 5000
     objective_w: float = 0.4
+    delta_regularization: float = 1.0e-5
+    delta_rate_regularization: float = 1.0e-4
     force_clip: float | Iterable[float] | None = 10.0
     optimize_k: bool = True
     optimize_d: bool = True
@@ -67,8 +69,6 @@ class OnlineAdmittanceOptimizerConfig:
     md_min: float | Iterable[float] = 1e-3
     error_weights: float | Iterable[float] = 1.0
     velocity_error_weights: float | Iterable[float] = 1.0
-    delta_regularization: float = 1e-5
-    delta_rate_regularization: float = 1e-4
     maxiter: int = 40
     ftol: float = 1e-6
     finite_diff_eps: float = 1e-3
@@ -81,8 +81,11 @@ class OnlineAdmittanceOptimizerConfig:
         self.optimize_period_sec = float(self.optimize_period_sec)
         self.force_buffer_max_samples = int(self.force_buffer_max_samples)
         self.objective_w = float(self.objective_w)
-        self.delta_regularization = float(self.delta_regularization)
-        self.delta_rate_regularization = float(self.delta_rate_regularization)
+        self.delta_regularization = max(float(self.delta_regularization), 0.0)
+        self.delta_rate_regularization = max(
+            float(self.delta_rate_regularization),
+            0.0,
+        )
         self.maxiter = int(self.maxiter)
         self.ftol = float(self.ftol)
         self.finite_diff_eps = float(self.finite_diff_eps)
@@ -100,10 +103,6 @@ class OnlineAdmittanceOptimizerConfig:
             raise ValueError("`force_buffer_max_samples` must be positive.")
         if not 0.0 <= self.objective_w <= 1.0:
             raise ValueError("`objective_w` must be within [0, 1].")
-        if self.delta_regularization < 0.0:
-            raise ValueError("`delta_regularization` must be non-negative.")
-        if self.delta_rate_regularization < 0.0:
-            raise ValueError("`delta_rate_regularization` must be non-negative.")
         if self.maxiter <= 0:
             raise ValueError("`maxiter` must be positive.")
         if self.ftol <= 0.0:
@@ -573,11 +572,16 @@ class OnlineAdmittanceResidualOptimizer:
             error_weights=cfg.error_weights,
             velocity_error_weights=cfg.velocity_error_weights,
         )
-        delta_cost = cfg.delta_regularization * float(np.dot(delta, delta))
-        prev_delta = np.concatenate([self.last_delta_k, self.last_delta_d], axis=0)
-        rate_delta = delta - prev_delta
-        rate_cost = cfg.delta_rate_regularization * float(np.dot(rate_delta, rate_delta))
-        return float(rollout_cost + delta_cost + rate_cost)
+        previous_delta = np.concatenate(
+            [self.last_delta_k, self.last_delta_d],
+            axis=0,
+        )
+        regularization = cfg.delta_regularization * float(np.dot(delta, delta))
+        rate_delta = delta - previous_delta
+        rate_regularization = cfg.delta_rate_regularization * float(
+            np.dot(rate_delta, rate_delta)
+        )
+        return float(rollout_cost + regularization + rate_regularization)
 
     def _build_result(
         self,

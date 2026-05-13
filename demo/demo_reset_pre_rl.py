@@ -22,7 +22,7 @@ POS_RDM_RANGE = np.array(
         [-0.04, 0.04],
         [-0.04, 0.04],
         [0.05, 0.06],
-        [3 / 180 * np.pi, 7 / 180 * np.pi],
+        [3 / 180 * np.pi, 3 / 180 * np.pi],
     ],
     dtype=float,
 )
@@ -228,8 +228,14 @@ def main():
     else:
         target_eef_pose_w = np.array([0.047, -0.680, -0.136, 0.64085638,  0.29883624, 0.64085638, -0.29883624])
         _move_arm_to_eef_pose_world(env, target_eef_pose_w)
+        
 
         # target_eef_pose_w = np.array([0.047, -0.680, -0.136 - 0.07, 0.64085638,  0.29883624, 0.64085638, -0.29883624])
+        # _move_arm_to_eef_pose_world(env, target_eef_pose_w)
+
+        # target_eef_pose_w = np.array([0.047 + 0.12, -0.680 + 0.10, -0.136, 0.64085638,  0.29883624, 0.64085638, -0.29883624])
+        # _move_arm_to_eef_pose_world(env, target_eef_pose_w)
+        # target_eef_pose_w = np.array([0.047 + 0.12, -0.680 + 0.10, -0.136 - 0.07, 0.64085638,  0.29883624, 0.64085638, -0.29883624])
         # _move_arm_to_eef_pose_world(env, target_eef_pose_w)
 
     print(f"pose: {env.get_tcp_pose_base_state()}")
