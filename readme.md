@@ -18,6 +18,15 @@
     
     ros2 topic pub --once /left/rm_driver/set_realtime_push_cmd rm_ros_interfaces/msg/Setrealtimepush "{cycle: 1, port: 8089, force_coordinate: 0, ip: '192.168.1.20', hand_enable: false, aloha_state_enable: false, arm_current_status_enable: true, expand_state_enable: true, joint_speed_enable: true, lift_state_enable: true, plus_base_enable: true, plus_state_enable: true}"
 
+
+一般使用流程：
+    
+    1、开机（打开机器人电源，等待硬件初始化完毕），打开ros节点（以上部分）
+    2、物块摆放在转运台黄线内
+    3、python demo/demo_reset_pre_rl.py 然后y，然后用选项1,把物块抓到虎钳上方
+    4、python demo/demo_auto_run_my_opt.py 自动循环执行随机重置、插入
+
+
 常用demo介绍：
 
 demo_reset_pre_rl.py：
@@ -58,6 +67,29 @@ demo_reset_put_stock.py
         python demo/demo_reset_put_stock.py
 
 demo_auto_run_baseline_paper.py
+
+    ******************************************************
+    人写的部分：
+        测试baseline使用，一般不建议运行
+
+        使用MLP还是TCN网络（51行处），当前为TCN：
+
+        # DEFAULT_BASELINE_ACTOR_PATH = PROJECT_ROOT / "result" / "mlp_single_frame_2/actor_best.pth"  # 默认RL策略权重路径；切换网络架构时同步改成对应权重。
+        # DEFAULT_POLICY_ARCH = "mlp"  # baseline使用的RL策略网络架构；可选"mlp"或"tcn"。
+        DEFAULT_BASELINE_ACTOR_PATH = PROJECT_ROOT / "result" / "142/actor_best.pth"  # 默认RL策略权重路径；切换网络架构时同步改成对应权重。
+        DEFAULT_POLICY_ARCH = "tcn"  # baseline使用的RL策略网络架构；可选"mlp"或"tcn"。
+
+        是否使用在线自适应（对比论文中的配置），效果一般，当前为否：
+        DEFAULT_ENABLE_ONLINE_ADMITTANCE_OPTIMIZATION = False
+
+        设置了种子DEFAULT_RANDOM_SEED = 7，因此每次重置位置一样
+        注意每次重置时，用手扶正物块与夹爪对齐（上沿对齐）
+        设置了
+            DEFAULT_VISE_POSE_XY_RANDOM_RADIUS_MIN = 0.00
+            DEFAULT_VISE_POSE_XY_RANDOM_RADIUS = 0.005
+        因此，rl策略得到虎钳位置是不对准的
+
+    ******************************************************
 
     要求：
         1. 机械臂、夹爪、UDP实时推送已启动
@@ -127,6 +159,31 @@ demo_auto_run_baseline_paper.py
         summary_csv = 汇总CSV路径
 
 demo_auto_run_my_opt.py
+
+    ******************************************************
+    人写的部分：
+        默认模式为目前的最优配置，启动命令：python demo/demo_auto_run_my_opt.py
+
+        以下可修改使用的策略网络：
+            DEFAULT_BASELINE_ACTOR_PATH = PROJECT_ROOT / "result" / "142" / "actor_best.pth"
+            DEFAULT_POLICY_ARCH = "tcn"
+
+        仅在接触段生效，建议打开：
+            DEFAULT_APPLY_COMPENSATION_ONLY_DURING_CONTACT = True
+        无碰阶段步长x_actual和xc的差值，效果很差，别开：
+            DEFAULT_ENABLE_FREE_SPACE_TRACKING_COMPENSATION = False
+        使用在线自适应，建议打开：
+            DEFAULT_ENABLE_MY_OPT = True
+        
+        设置了种子DEFAULT_RANDOM_SEED = 7，因此每次重置位置一样
+        注意每次重置时，用手扶正物块与夹爪对齐（上沿对齐）
+        设置了
+            DEFAULT_VISE_POSE_XY_RANDOM_RADIUS_MIN = 0.00
+            DEFAULT_VISE_POSE_XY_RANDOM_RADIUS = 0.005
+        因此，rl策略得到虎钳位置是不对准的
+
+    ******************************************************
+
 
     要求：
         1. 机械臂、夹爪、UDP实时推送已启动
