@@ -57,103 +57,160 @@ demo_reset_put_stock.py
         conda activate rm75
         python demo/demo_reset_put_stock.py
 
-demo_rl_policy_run_rbf_comp2.py
+demo_auto_run_baseline_paper.py
 
-    要求：物块已位于虎钳上方区域
+    要求：
+        1. 机械臂、夹爪、UDP实时推送已启动
+        2. 夹爪已夹取物块
+        3. 运行前确认工作空间安全，脚本会自动多轮reset至虎钳上方并执行策略
 
-    功能：RL策略 + RBFNN对接触段的导纳参数自适应调整
-        K = K_rl + K_rbf
-        D = D_rl + D_rbf
-
-    当前默认模式：
-        1. 默认使用RBFNN修正导纳参数，即 apply_to_control=True
-        2. 默认优先加载 result/rbf_spsa_res_1/rbf_weight_onpolicy_best.json
-        3. 默认不输出RBF输入CSV日志
-
-    配置加载优先级：
-        result/rbf_spsa_res_1/rbf_weight_onpolicy_best.json
-        result/rbf_spsa_res_1/rbf_weight_onpolicy_next.json
-        result/rbf_spsa_res_1/rbf_weight_init_supervised2.json
-        result/rbf_spsa_res_1/rbf_weight_init_supervised.json
-        result/rbf_spsa_res_1/rbf_cluster_config.json
-
-    bash:
-        conda activate rm75
-
-        # 模式1：全功能运行
-        # 使用best json，RBFNN残差直接作用到控制，不输出CSV
-        python demo/demo_rl_policy_run_rbf_comp2.py
-        
-        # 模式2：不使用RBFNN调整
-        # 仍会计算RBF相关信息，但不会把RBF残差加到导纳控制参数上
-        python demo/demo_rl_policy_run_rbf_comp2.py --disable-rbf-control
-
-        # 模式3：全功能运行，并输出RBF输入CSV日志
-        # apply模式下输出到 result/rbf_spsa_res_1/rbf_input_samples.csv
-        python demo/demo_rl_policy_run_rbf_comp2.py --enable-rbf-csv-logging
-
-        # 模式4：不使用RBFNN调整，但输出shadow CSV日志
-        # shadow模式下输出到 result/rbf_spsa_res_1/rbf_input_samples_shadow.csv
-        python demo/demo_rl_policy_run_rbf_comp2.py --disable-rbf-control --enable-rbf-csv-logging
-
-        # 模式5：指定另一套RBF结果目录
-        # 该目录中仍按上面的配置加载优先级查找json
-        python demo/demo_rl_policy_run_rbf_comp2.py --rbf-result-dir result/rbf_spsa_res_1
-
-demo_test_rbf_onpolicy2.py
-
-    要求：物块已位于虎钳上方区域
-
-    功能：测试comp2版本RBFNN补偿效果，不训练，不更新W
+    功能：论文baseline自动评估
+        1. 每轮自动采样reset位姿
+        2. 运行原始RL策略，不使用RBFNN补偿
+        3. 默认不启用online admittance optimization，即只测baseline策略
+        4. 自动记录每轮成功率、执行时间、峰值接触力、失败原因等统计
 
     当前默认模式：
-        1. 默认使用RBFNN修正导纳参数，即 apply_to_control=True
-        2. 默认优先加载 result/rbf_spsa_res_1/rbf_weight_onpolicy_best.json
-        3. 默认不输出RBF输入CSV日志
-        4. 默认测试10次
-        5. 默认测试结果写入 result/rbf_spsa_res_1/test_runs2/
-
-    配置加载优先级：
-        result/rbf_spsa_res_1/rbf_weight_onpolicy_best.json
-        result/rbf_spsa_res_1/auto_run_spsa/best/rbf_weight_onpolicy_next.json
-        result/rbf_spsa_res_1/rbf_weight_onpolicy_next.json
-        result/rbf_spsa_res_1/auto_run_spsa/latest/rbf_weight_onpolicy_next.json
-        result/rbf_spsa_res_1/rbf_weight_init_supervised2.json
-        result/rbf_spsa_res_1/rbf_weight_init_supervised.json
-        result/rbf_spsa_res_1/rbf_cluster_config.json
+        1. 默认策略权重：result/142/actor_best.pth
+        2. 默认策略结构：tcn
+        3. 默认TCN历史长度：8
+        4. 默认评估次数：20
+        5. 默认随机种子：7
+        6. 默认结果目录：result/baseline_paper_1/
+        7. 默认自动评估目录：result/baseline_paper_1/auto_run_baseline/
+        8. 默认记录servo loop trace，并保存力曲线图
+        9. 默认结束后执行一次nominal vise_pose_w的最终reset
 
     默认输出文件：
-        result/rbf_spsa_res_1/test_runs2/test_YYYYmmdd_HHMMSS/test_config.json
-        result/rbf_spsa_res_1/test_runs2/test_YYYYmmdd_HHMMSS/reset_poses.json
-        result/rbf_spsa_res_1/test_runs2/test_YYYYmmdd_HHMMSS/test_result.json
+        result/baseline_paper_1/baseline_rollout_samples.csv
+        result/baseline_paper_1/auto_run_baseline/baseline_summary.csv
+        result/baseline_paper_1/auto_run_baseline/baseline_state.json
+        result/baseline_paper_1/auto_run_baseline/run_YYYYmmdd_HHMMSS/baseline_results.json
+        result/baseline_paper_1/auto_run_baseline/run_YYYYmmdd_HHMMSS/eval_metrics.csv
 
     bash:
         conda activate rm75
 
-        # 模式1：默认测试
-        # 使用best json，RBFNN残差直接作用到控制，不输出CSV，测试10次
-        python demo/demo_test_rbf_onpolicy2.py
+        # 模式1：默认baseline评估
+        python demo/demo_auto_run_baseline_paper.py
 
-        # 模式2：指定测试次数
-        python demo/demo_test_rbf_onpolicy2.py --num-evals 5
+        # 模式2：指定评估次数
+        python demo/demo_auto_run_baseline_paper.py --num-evals 5
 
-        # 模式3：不使用RBFNN调整
-        # 仍会计算RBF相关信息，但不会把RBF残差加到导纳控制参数上
-        python demo/demo_test_rbf_onpolicy2.py --no-enable-rbf-correction
+        # 模式3：失败后继续后续轮次，而不是中断整次评估
+        python demo/demo_auto_run_baseline_paper.py --keep-going-on-rollout-failure
 
-        # 模式4：输出RBF输入CSV日志
-        # CSV会写入本次test run目录下的candidate/目录
-        python demo/demo_test_rbf_onpolicy2.py --enable-rbf-csv-logging
+        # 模式4：dry run，只测试自动评估流程，不运动机器人
+        python demo/demo_auto_run_baseline_paper.py --dry-run
 
-        # 模式5：指定待测试的RBF配置
-        python demo/demo_test_rbf_onpolicy2.py --config-path result/rbf_spsa_res_1/rbf_weight_onpolicy_best.json
+        # 模式5：指定策略权重和策略结构
+        python demo/demo_auto_run_baseline_paper.py --actor-path result/142/actor_best.pth --policy-arch tcn --tcn-history-len 8
 
-        # 模式6：指定另一套RBF结果目录
-        python demo/demo_test_rbf_onpolicy2.py --result-dir result/rbf_spsa_res_1
+        # 模式6：指定结果目录
+        python demo/demo_auto_run_baseline_paper.py --result-dir result/baseline_paper_1
 
-    终端启动后会打印：
-        config = 当前实际测试的json路径
-        num_evals = 当前测试次数
-        enable_rbf_correction = True/False
-        enable_rbf_csv_logging = True/False
-        test_dir = 当前测试结果目录
+        # 模式7：关闭servo loop trace或力曲线图
+        python demo/demo_auto_run_baseline_paper.py --no-enable-servo-loop-trace --no-enable-force-xyz-plot
+
+        # 模式8：关闭最终nominal reset
+        python demo/demo_auto_run_baseline_paper.py --no-enable-final-nominal-reset
+
+        # 模式9：如需测试baseline框架内置的online admittance optimization，可显式打开
+        python demo/demo_auto_run_baseline_paper.py --enable-online-admittance-optimization
+
+    终端结束后会打印：
+        baseline done | success_rate=...
+        peak_contact_force_norm_world | mean/max/min/std/count
+        execution_time_sec | mean/max/min/std/count
+        details = 本次baseline_results.json路径
+        eval_metrics_csv = 本次eval_metrics.csv路径
+        summary_csv = 汇总CSV路径
+
+demo_auto_run_my_opt.py
+
+    要求：
+        1. 机械臂、夹爪、UDP实时推送已启动
+        2. 夹爪已夹取物块
+        3. 运行前确认工作空间安全，脚本会自动多轮reset至虎钳上方并执行策略
+
+    功能：RL策略 + 自定义短时域record/replay导纳残差优化自动评估
+        1. 每轮自动采样reset位姿
+        2. 使用原始RL输出的K/D作为基准
+        3. 接触段在线优化delta_K、delta_D，并叠加到控制参数上
+        4. 自动记录成功率、执行时间、峰值接触力、tracking error、优化器状态等统计
+
+    当前默认模式：
+        1. 默认启用my-opt，即 enable_my_opt=True
+        2. 默认策略权重：result/142/actor_best.pth
+        3. 默认策略结构：tcn
+        4. 默认TCN历史长度：8
+        5. 默认评估次数：20
+        6. 默认随机种子：7
+        7. 默认结果目录：result/my_opt_paper_1/
+        8. 默认自动评估目录：result/my_opt_paper_1/auto_run_my_opt/
+        9. 默认优化周期：0.05s，预测时域：0.20s，优化dt：0.01s
+        10. 默认只在检测到接触时施加和优化补偿
+        11. 默认记录servo loop trace，并保存力曲线图
+        12. 默认结束后执行一次nominal vise_pose_w的最终reset
+
+    默认输出文件：
+        result/my_opt_paper_1/my_opt_rollout_samples.csv
+        result/my_opt_paper_1/auto_run_my_opt/my_opt_summary.csv
+        result/my_opt_paper_1/auto_run_my_opt/my_opt_state.json
+        result/my_opt_paper_1/auto_run_my_opt/run_YYYYmmdd_HHMMSS/my_opt_results.json
+        result/my_opt_paper_1/auto_run_my_opt/run_YYYYmmdd_HHMMSS/eval_metrics.csv
+
+    bash:
+        conda activate rm75
+
+        # 模式1：默认my-opt评估
+        python demo/demo_auto_run_my_opt.py
+
+        # 模式2：指定评估次数
+        python demo/demo_auto_run_my_opt.py --num-evals 5
+
+        # 模式3：关闭my-opt补偿，只跑同一自动评估流程下的RL策略
+        python demo/demo_auto_run_my_opt.py --no-enable-my-opt
+
+        # 模式4：失败后继续后续轮次，而不是中断整次评估
+        python demo/demo_auto_run_my_opt.py --keep-going-on-rollout-failure
+
+        # 模式5：dry run，只测试自动评估流程，不运动机器人
+        python demo/demo_auto_run_my_opt.py --dry-run
+
+        # 模式6：指定策略权重和策略结构
+        python demo/demo_auto_run_my_opt.py --actor-path result/142/actor_best.pth --policy-arch tcn --tcn-history-len 8
+
+        # 模式7：指定结果目录
+        python demo/demo_auto_run_my_opt.py --result-dir result/my_opt_paper_1
+
+        # 模式8：调整优化周期、预测时域和迭代次数
+        python demo/demo_auto_run_my_opt.py --optimize-period-sec 0.05 --horizon-sec 0.20 --opt-dt 0.01 --opt-maxiter 30
+
+        # 模式9：启用接触门控alpha_c平滑爬升/下降
+        python demo/demo_auto_run_my_opt.py --enable-contact-gate
+
+        # 模式10：启用力安全门控，接触力超过F-safe的方向禁止正向增大刚度
+        python demo/demo_auto_run_my_opt.py --enable-force-safety-gate --F-safe 15 15 15 5 5 5
+
+        # 模式11：限制相邻优化窗口delta_K/delta_D变化量
+        python demo/demo_auto_run_my_opt.py --enable-delta-eta-step-limit --delta-eta-step-max 3 3 3 3 3 3 8 8 8 8 8 8
+
+        # 模式12：输出actual - x_c平移误差曲线
+        python demo/demo_auto_run_my_opt.py --enable-actual-xc-translation-plot
+
+        # 模式13：关闭servo loop trace或力曲线图
+        python demo/demo_auto_run_my_opt.py --no-enable-servo-loop-trace --no-enable-force-xyz-plot
+
+        # 模式14：关闭最终nominal reset
+        python demo/demo_auto_run_my_opt.py --no-enable-final-nominal-reset
+
+    终端结束后会打印：
+        my-opt done | success_rate=...
+        peak_contact_force_norm_world | mean/max/min/std/count
+        execution_time_sec | mean/max/min/std/count
+        tracking x_c_minus_x_d position_norm | free/contact mean/max
+        tracking x_actual_minus_x_c position_norm | free/contact mean/max
+        details = 本次my_opt_results.json路径
+        eval_metrics_csv = 本次eval_metrics.csv路径
+        summary_csv = 汇总CSV路径

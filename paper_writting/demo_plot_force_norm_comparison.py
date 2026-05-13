@@ -34,19 +34,19 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 DATASETS = [
     {
-        "relative_path": "result/0mm-5mm/Ours",
+        "relative_path": "result/vise_81mm_rdm_0-5mm/Ours",
         "label": "Ours",
     },
     {
-        "relative_path": "result/0mm-5mm/Direct Transfer",
+        "relative_path": "result/vise_81mm_rdm_0-5mm/Direct Transfer",
         "label": "Direct Transfer",
     },
     {
-        "relative_path": "result/0mm-5mm/MLP with ORAL",
+        "relative_path": "result/vise_81mm_rdm_0-5mm/MLP with ORAL",
         "label": "MLP with ORAL",
     },
     {
-        "relative_path": "result/0mm-5mm/MS-TCN with ORAL",
+        "relative_path": "result/vise_81mm_rdm_0-5mm/MS-TCN with ORAL",
         "label": "MS-TCN with ORAL",
     },
 ]
@@ -55,7 +55,7 @@ SERVO_DT_SEC = 0.002
 SMOOTHING_WINDOW_STEPS = 1  # Moving-average window; 1 disables smoothing.
 ZERO_TIME_AT_TEST_START = True
 INCLUDE_FINAL_RESET = False
-OUTPUT_DIR = PROJECT_ROOT / "result" / "0mm-5mm" / "force_norm_figures"
+OUTPUT_DIR = PROJECT_ROOT / "result" / "vise_81mm_rdm_0-5mm" / "force_norm_figures"
 OUTPUT_BASENAME = "force_norm_comparison"
 SAVE_PDF = True
 DPI = 220
